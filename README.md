@@ -14,6 +14,7 @@
 
 | 路径 | 内容 |
 |---|---|
+| `ROADMAP.md` | M0 实现清单、M1 前置条件与回灌门禁 |
 | `docs/security/PWAUDIT-DESIGN.md` | 口令审计 M0：设计与判据 |
 | `docs/README.md` | 文档索引（每篇一行） |
 
