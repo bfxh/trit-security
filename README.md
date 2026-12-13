@@ -16,7 +16,10 @@
 |---|---|
 | `ROADMAP.md` | M0 实现清单、M1 前置条件与回灌门禁 |
 | `docs/security/PWAUDIT-DESIGN.md` | 口令审计 M0：设计与判据 |
+| `docs/results/M0-READINGS.md` | M0 实测读数与负结果对照 |
 | `docs/README.md` | 文档索引（每篇一行） |
+| `src/` | `pwaudit` 实现：`target` / `rules` / `metrics` / `main`，零外部依赖 |
+| `scripts/` | 合成语料生成、台账复核、两份台账对照 |
 
 ## 三条边界（写进判据，不靠自觉）
 
@@ -42,4 +45,17 @@
 
 ## 状态
 
-M0 口令审计：**设计完成，实现未开始**。读数与负结果见 `docs/security/PWAUDIT-DESIGN.md` 的「未证栏」。
+M0 口令审计：**单线程实现完成**。14 个单元测试；J1–J6 全绿；1000 条合成语料 `full` 命中 1000/1000、单线程 2.88M tries/s、台账复核 0 失败。
+
+读数与负结果见 [`docs/results/M0-READINGS.md`](docs/results/M0-READINGS.md)。没做的三件（`--jobs` 并行、内存预算、外部规则表 `rules.toml`）在 [`ROADMAP.md`](ROADMAP.md) 里写了理由，不藏在文档缝里。
+
+## 快速上手
+
+```powershell
+cargo build --release
+python -X utf8 scripts/pwaudit_corpus.py --n 1000 --out out/corpus1k.jsonl --plain out/plain1k.jsonl
+.\target\release\pwaudit.exe --targets out\corpus1k.jsonl --dict out\demo.dict --preset full --budget-tries 5000000 --time-limit-ms 600000 --i-own-this "自建合成语料" --out out\audit.1k.jsonl
+python -X utf8 scripts/pwaudit_replay.py out/audit.1k.jsonl --plain out/plain1k.jsonl
+```
+
+`--i-own-this` 必填；清单里出现 URL / host 形态直接退出 3；台账只落命中候选的 `sha256` 与长度，不落明文。

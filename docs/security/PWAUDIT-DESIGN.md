@@ -49,10 +49,11 @@ crates/pwaudit/
   src/main.rs      # CLI、预算、调度、台账写出
   src/lib.rs       # 对外 API：audit(list, rules, budget) -> Verdict
   src/target.rs    # 算法识别 + 零依赖哈希实现 + 自校验
-  src/rules.rs     # 候选生成（字典 / 变异 / 掩码），规则逐条自证
+  src/rules.rs     # 候选生成（字典 / 变异 / 掩码），规则逐条自证；预设 dict|basic|full 写在代码里
   src/metrics.rs   # 吞吐 / 单条耗时 p50·p90 / 规则贡献度
-  rules.toml       # 规则表
 ```
+
+M0 实际落在本仓根目录的 `src/`（独立 crate，不占主仓 cargo workspace），回灌时整体平移到 `crates/pwaudit/`。
 
 各件职责：
 
@@ -61,8 +62,9 @@ crates/pwaudit/
    - 字典：本地词表按行读，UTF-8，去重保序；
    - 变异：大小写三档、后缀数字 `0..9999`、年份 `1900..2099`、leet 替换（`a→@4 e→3 i→1 o→0 s→$5`）、反转与重复；
    - 掩码：`?l/?u/?d/?s` 子集，**带显式空间上界**，超界拒绝而不是悄悄截断；
-   - 规则表落 `rules.toml`，一条规则一行判据 + 单测。
-3. **main.rs**：预算三件（`--budget-tries`、`--time-limit-ms`、`--max-ram-mb`）+ `--jobs` 分片；任一预算耗尽立即收敛为 `NotWithinBudget`，台账写清是哪个预算先耗光。
+   - 规则集：M0 用预设 `--preset dict|basic|full`（纯字典 / +后缀数字 0..99 / +后缀数字 0..9999 与年份），
+     规则写在 `rules.rs` 并逐条单测；不做外部规则表，少一个规则注入面。
+3. **main.rs**：预算 `--budget-tries`、`--time-limit-ms` 两件；任一预算耗尽立即收敛为 `NotWithinBudget`，台账 `budget_hit` 写清是哪个预算先耗光。M0 固定单线程（`--jobs 1`）：并行会让 `tries` 随调度漂移、破坏 J2，确定性分片留 M1；`--max-ram-mb` 同样留 M1（候选流式生成，M0 无大缓冲）。
 4. **metrics.rs**：`tries/s`、单目标耗时 p50/p90、命中按规则归因（哪条规则贡献了多少命中）。
 5. **台账**：`audit.jsonl`，schema `pwaudit/1`，一行一目标：
 
@@ -87,22 +89,24 @@ crates/pwaudit/
 
 ## 5. 复算
 
-```bash
+```powershell
 # 1. 造合成语料（已知口令，只用于评测）
-python -X utf8 scripts/pwaudit_corpus.py --n 1000 --out out/pw_corpus.hashes.jsonl
+python -X utf8 scripts/pwaudit_corpus.py --n 1000 --out out/corpus1k.jsonl --plain out/plain1k.jsonl
 
 # 2. 跑审计（--i-own-this 必填）
-cargo run --release -p pwaudit -- \
-  --targets out/pw_corpus.hashes.jsonl --rules crates/pwaudit/rules.toml \
-  --budget-tries 50000000 --time-limit-ms 600000 --jobs 8 \
-  --i-own-this "自建合成语料，用于本仓评测" --out out/audit.jsonl
+cargo build --release
+.\target\release\pwaudit.exe --targets out\corpus1k.jsonl --dict out\demo.dict --preset full `
+  --budget-tries 5000000 --time-limit-ms 600000 `
+  --i-own-this "自建合成语料，用于本仓评测" --out out\audit.1k.jsonl
 
 # 3. 台账复核：逐条重算判定与 sha256
-python -X utf8 scripts/pwaudit_replay.py out/audit.jsonl --corpus out/pw_corpus.jsonl
+python -X utf8 scripts/pwaudit_replay.py out/audit.1k.jsonl --plain out/plain1k.jsonl
 
 # 4. 负结果对照：纯字典 vs 字典+规则
-python -X utf8 scripts/pwaudit_compare.py out/audit.dict.jsonl out/audit.jsonl
+python -X utf8 scripts/pwaudit_compare.py out/audit.dict.jsonl out/audit.1k.jsonl
 ```
+
+M0 实测读数与逐条证据见 [`../results/M0-READINGS.md`](../results/M0-READINGS.md)。
 
 ## 6. 未证栏
 
@@ -111,6 +115,8 @@ python -X utf8 scripts/pwaudit_compare.py out/audit.dict.jsonl out/audit.jsonl
 - **不覆盖慢哈希**：bcrypt / scrypt / argon2 一律 `Unknown`，成本模型与并行策略都未做。
 - **生成式猜测模型（M1）只在设计里**：若做，只允许在公开/合成语料上训练与评测，只对确定性规则已生成的候选做**排序**，不生成新候选、不接真实清单；这条要写死在模块入口的参数校验里，不是写在文档里。
 - **规则集只到 M0 手写集合**：未做大规模搜索/调参，规则贡献度读数只作诊断，不作强度结论。
+- **未做并行与内存预算**：`--jobs` 固定 1、`--max-ram-mb` 未实现，理由见 ROADMAP「明确没做的三件」。
+- **未与 hashcat 并排**：本机未装，J4 只有绝对值，按判据标「不可比」。
 
 ## 7. 与主仓边界的对齐
 

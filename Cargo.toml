@@ -1,0 +1,13 @@
+[package]
+name = "pwaudit"
+version = "0.1.0"
+edition = "2021"
+description = "口令审计 M0：离线、三值判定、可复算"
+publish = false
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
