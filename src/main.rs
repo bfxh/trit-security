@@ -563,7 +563,7 @@ fn parse_args() -> Opt {
     if args.len() <= 1 {
         eprintln!(
             "用法：pwaudit --targets <jsonl|tsv> --dict <词表> --out <台账> --i-own-this \"<授权声明>\"\n\
-             \x20      [--preset dict|basic|full] [--rules <规则文件>] [--order word|class]\n\
+             \x20      [--preset dict|basic|full|wide] [--rules <规则文件>] [--order word|class]\n\
              \x20      [--mask '?l?l?d?d'] [--mask-max-space N]\n\
              \x20      [--budget-tries N] [--time-limit-ms N] [--max-ram-mb N] [--jobs N] [--expect-sha256 <hex>]"
         );
@@ -651,3 +651,4 @@ fn parse_args() -> Opt {
     }
     opt
 }
+

@@ -45,19 +45,20 @@
 
 ## 状态
 
-M0 口令审计：**实现完成（多线程 + 外部规则表 + 内存预算）**。M1 第一步（确定性重排 `--order class`）已落地。22 个单元测试，J1–J7 全绿。
+M0 口令审计：**实现完成（多线程 + 外部规则表 + 内存预算）**。M1 第一步（确定性重排 `--order class`）已落地，评测语料换成更杂的 `wide` 口径。24 个单元测试，J1–J7 全绿。
 
-1000 条合成语料 `full`：单线程 2.77M tries/s、4 线程 9.98M tries/s（3.60×）；`--order class` 把「命中前猜了几个」从 55.97M 压到 4.20M（**13.3×**），命中语义逐条不变，台账复核 0 失败。
+1000 条 `classic` 合成语料 `full`：单线程 2.77M tries/s、4 线程 9.98M tries/s（3.60×）；`--order class` 把「命中前猜了几个」从 55.97M 压到 4.20M（**13.3×**）。
+184 词 `wide` 语料上 `full` 只剩 832/1000，缺口精确落在三类尾巴（符号后缀 69、符号+数字 91、补零四位 8）；`--preset wide` 补上后 1000/1000，且跑 classic 语料时尝试数与 `full` 完全相同。
 
-读数与负结果见 [`docs/results/M0-READINGS.md`](docs/results/M0-READINGS.md)。并行口径、规则文件格式、内存预算、重排口径的取舍写在 [`ROADMAP.md`](ROADMAP.md)，不藏在文档缝里。
+读数见 [`docs/results/M0-READINGS.md`](docs/results/M0-READINGS.md)，取舍写在 [`ROADMAP.md`](ROADMAP.md)。
 
 ## 快速上手
 
 ```powershell
 cargo build --release
-python -X utf8 scripts/pwaudit_corpus.py --n 1000 --out out/corpus1k.jsonl --plain out/plain1k.jsonl
-.\target\release\pwaudit.exe --targets out\corpus1k.jsonl --dict out\demo.dict --preset full --order class --jobs 4 --budget-tries 5000000 --time-limit-ms 600000 --i-own-this "自建合成语料" --out out\audit.1k.jsonl
-python -X utf8 scripts/pwaudit_replay.py out\audit.1k.jsonl --plain out\plain1k.jsonl
+python -X utf8 scripts/pwaudit_corpus.py --profile wide --n 1000 --out out\wide.hashes.jsonl --plain out\wide.plain.jsonl --dict-out out\wide.dict
+.\target\release\pwaudit.exe --targets out\wide.hashes.jsonl --dict out\wide.dict --preset wide --order class --jobs 4 --budget-tries 5000000 --i-own-this "自建合成语料" --out out\wide.audit.jsonl
+python -X utf8 scripts/pwaudit_replay.py out\wide.audit.jsonl --plain out\wide.plain.jsonl
 ```
 
 规则也可以外置：`--rules out\rules.full.conf`（行式 `variants` / `digit_max` / `years`，见 `src/rules.rs` 的 `RuleSpec::parse`）。掩码默认空间上限 10⁹，超界拒绝，`--mask-max-space` 可显式放宽。

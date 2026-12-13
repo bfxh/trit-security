@@ -16,6 +16,12 @@ pub enum Variant {
     Rev,
     Dup,
     Leet,
+    /// 词 + 单个符号（`!@#$%^&*.-_`）
+    Symbol,
+    /// 词 + 符号 + 一位数字
+    SepDigit,
+    /// 词 + 四位补零数字（`0000`..`9999`）
+    Pad4,
 }
 
 impl Variant {
@@ -28,6 +34,9 @@ impl Variant {
             Variant::Rev => "dict:rev",
             Variant::Dup => "dict:dup",
             Variant::Leet => "rule:leet",
+            Variant::Symbol => "rule:symbol",
+            Variant::SepDigit => "rule:sep",
+            Variant::Pad4 => "rule:pad4",
         }
     }
 
@@ -40,7 +49,25 @@ impl Variant {
             "rev" => Some(Variant::Rev),
             "dup" => Some(Variant::Dup),
             "leet" => Some(Variant::Leet),
+            "symbol" => Some(Variant::Symbol),
+            "sep" => Some(Variant::SepDigit),
+            "pad4" => Some(Variant::Pad4),
             _ => None,
+        }
+    }
+
+    /// 一词只产出一个候选，还是展开成一族候选。
+    pub fn is_expansion(self) -> bool {
+        matches!(self, Variant::Symbol | Variant::SepDigit | Variant::Pad4)
+    }
+
+    /// 展开型变体的候选数（单串型为 1）。
+    pub fn width(self) -> u64 {
+        match self {
+            Variant::Symbol => SYMBOLS.chars().count() as u64,
+            Variant::SepDigit => SYMBOLS.chars().count() as u64 * 10,
+            Variant::Pad4 => 10_000,
+            _ => 1,
         }
     }
 
@@ -63,9 +90,12 @@ impl Variant {
             Variant::Rev => w.chars().rev().collect(),
             Variant::Dup => format!("{}{}", w, w),
             Variant::Leet => leetify(w),
+            Variant::Symbol | Variant::SepDigit | Variant::Pad4 => w.to_string(),
         }
     }
 }
+
+const SYMBOLS: &str = "!@#$%^&*.-_";
 
 const ALL_VARIANTS: [Variant; 7] = [
     Variant::Dict,
@@ -75,6 +105,19 @@ const ALL_VARIANTS: [Variant; 7] = [
     Variant::Rev,
     Variant::Dup,
     Variant::Leet,
+];
+
+const WIDE_VARIANTS: [Variant; 10] = [
+    Variant::Dict,
+    Variant::Lower,
+    Variant::Upper,
+    Variant::Cap,
+    Variant::Rev,
+    Variant::Dup,
+    Variant::Leet,
+    Variant::Symbol,
+    Variant::SepDigit,
+    Variant::Pad4,
 ];
 
 /// 一条规则的全部参数：开哪些变体、后缀数字上界、年份区间（闭区间）。
@@ -113,16 +156,23 @@ impl RuleSpec {
                 digit_max: 10_000,
                 years: Some((1900, 2099)),
             },
+            Preset::Wide => RuleSpec {
+                variants: WIDE_VARIANTS.to_vec(),
+                digit_max: 10_000,
+                years: Some((1900, 2099)),
+            },
         }
     }
 
-    /// 每个词的候选数（不含掩码）。
+    /// 每个词的候选数（不含掩码）。展开型变体按宽度计。
     pub fn per_word(&self) -> u64 {
         let year_n = match self.years {
             Some((a, b)) => (b - a + 1) as u64,
             None => 0,
         };
-        self.variants.len() as u64 + self.digit_max as u64 + year_n
+        self.variants.iter().map(|v| v.width()).sum::<u64>()
+            + self.digit_max as u64
+            + year_n
     }
 
     /// 外部规则文件解析：行式 `key = value`，`#` 起注释，空行忽略。
@@ -225,6 +275,8 @@ pub enum Preset {
     Basic,
     /// 字典 + 重变异（后缀数字 0..10000 + 年份 1900..2099）
     Full,
+    /// Full + 三个展开型变体（符号后缀、符号+数字、四位补零数字）
+    Wide,
 }
 
 impl Preset {
@@ -233,6 +285,7 @@ impl Preset {
             "dict" => Some(Preset::Dict),
             "basic" => Some(Preset::Basic),
             "full" => Some(Preset::Full),
+            "wide" => Some(Preset::Wide),
             _ => None,
         }
     }
@@ -242,6 +295,7 @@ impl Preset {
             Preset::Dict => "dict",
             Preset::Basic => "basic",
             Preset::Full => "full",
+            Preset::Wide => "wide",
         }
     }
 }
@@ -329,7 +383,7 @@ impl Rules {
     {
         let mut tries = 0u64;
         for w in &self.words {
-            for var in &self.spec.variants {
+            for var in self.spec.variants.iter().filter(|v| !v.is_expansion()) {
                 tries += 1;
                 if !f(&var.render(w), var.name()) {
                     return tries;
@@ -353,6 +407,12 @@ impl Rules {
                     }
                 }
             }
+
+            for var in &self.spec.variants {
+                if var.is_expansion() && !emit_expansion(w, *var, f, &mut tries) {
+                    return tries;
+                }
+            }
         }
 
         if let Some(m) = &self.mask {
@@ -367,7 +427,7 @@ impl Rules {
         F: FnMut(&str, &'static str) -> bool,
     {
         let mut tries = 0u64;
-        for var in &self.spec.variants {
+        for var in self.spec.variants.iter().filter(|v| !v.is_expansion()) {
             for w in &self.words {
                 tries += 1;
                 if !f(&var.render(w), var.name()) {
@@ -398,11 +458,56 @@ impl Rules {
             }
         }
 
+        for var in self.spec.variants.iter().filter(|v| v.is_expansion()) {
+            for w in &self.words {
+                if !emit_expansion(w, *var, f, &mut tries) {
+                    return tries;
+                }
+            }
+        }
+
         if let Some(m) = &self.mask {
             tries += mask_for_each(m, f);
         }
         tries
     }
+}
+
+/// 展开型变体：一个词产出 `width()` 个候选。
+fn emit_expansion<F>(w: &str, var: Variant, f: &mut F, tries: &mut u64) -> bool
+where
+    F: FnMut(&str, &'static str) -> bool,
+{
+    match var {
+        Variant::Symbol => {
+            for c in SYMBOLS.chars() {
+                *tries += 1;
+                if !f(&format!("{}{}", w, c), var.name()) {
+                    return false;
+                }
+            }
+        }
+        Variant::SepDigit => {
+            for c in SYMBOLS.chars() {
+                for d in 0..10u32 {
+                    *tries += 1;
+                    if !f(&format!("{}{}{}", w, c, d), var.name()) {
+                        return false;
+                    }
+                }
+            }
+        }
+        Variant::Pad4 => {
+            for n in 0..10_000u32 {
+                *tries += 1;
+                if !f(&format!("{}{:04}", w, n), var.name()) {
+                    return false;
+                }
+            }
+        }
+        _ => {}
+    }
+    true
 }
 
 fn leetify(w: &str) -> String {
@@ -580,6 +685,45 @@ mod tests {
         assert_eq!(seen[1].0, "w1992");
         assert_eq!(seen[2].0, "w1991");
         assert_eq!(seen[3].0, "w1990");
+    }
+
+    #[test]
+    fn wide_preset_counts_and_expansions() {
+        let spec = RuleSpec::preset(Preset::Wide);
+        assert_eq!(spec.variants.len(), 10);
+        assert_eq!(spec.per_word(), 7 + 11 + 110 + 10_000 + 10_000 + 200);
+        let r = Rules {
+            words: vec!["w".to_string()],
+            spec: spec.clone(),
+            mask: None,
+            order: Order::Word,
+        };
+        let mut n = 0u64;
+        r.for_each(|_, _| {
+            n += 1;
+            true
+        });
+        assert_eq!(n, spec.per_word());
+    }
+
+    #[test]
+    fn expansion_variants_emit_expected_families() {
+        let spec = RuleSpec::parse("variants = symbol, sep, pad4\ndigit_max = 0\nyears = off\n").unwrap();
+        let r = Rules {
+            words: vec!["ab".to_string()],
+            spec: spec.clone(),
+            mask: None,
+            order: Order::Word,
+        };
+        let mut by_via = std::collections::HashMap::new();
+        let n = r.for_each(|_, v| {
+            *by_via.entry(v).or_insert(0u64) += 1;
+            true
+        });
+        assert_eq!(n, 11 + 110 + 10_000);
+        assert_eq!(by_via.get("rule:symbol"), Some(&11));
+        assert_eq!(by_via.get("rule:sep"), Some(&110));
+        assert_eq!(by_via.get("rule:pad4"), Some(&10_000));
     }
 
     #[test]

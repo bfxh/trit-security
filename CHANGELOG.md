@@ -39,6 +39,16 @@
 - 台账 meta 增补 `order`、`mask_max_space`。
 - 单元测试 19 → 22（两种顺序候选集合一致、类别铺开顺序、年份降序）。
 
+### Added（评测语料 v2：wide 口径 + 三个展开变体）
+
+- `scripts/pwaudit_corpus.py` 新增 `--profile classic|wide`：`classic` 与旧语料逐字节兼容（同 seed 1000 条明文完全一致）；
+  `wide` 用 184 个通用词、12 种风格、`--skew` 频率偏斜，并可 `--dict-out` 直接产出配套词表。
+- `--preset wide`：在 `full` 上挂 `rule:symbol`（词+符号）、`rule:sep`（词+符号+数字）、`rule:pad4`（词+补零四位），
+  每个展开变体有 `width()` 定宽、`per_word()` 计入总数，规则文件也认这三个名字。
+- 读数：`full` 在 wide 语料 832/1000，缺口 = `sep_digit` 91 + `symbol` 69 + `digit4` 8；`wide` 预设 1000/1000，
+  且跑 classic 语料时尝试数与 `full` 完全相同（4,200,929）——加规则没让简单目标变贵。
+- 单元测试 22 → 24（wide 预设计数、展开变体族计数）。
+
 ### Changed
 
 - `ROADMAP.md`：M1 第一步勾选；下一步（按候选打分）写明前置——先把评测语料换成词表更杂的数据。
