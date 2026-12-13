@@ -3,7 +3,7 @@
 //! 规则来源两处：预设（`--preset dict|basic|full`）与外部规则文件（`--rules <path>`，
 //! 行式 `key = value` 格式，见 `RuleSpec::parse` 的文档注释）。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -311,6 +311,8 @@ pub enum Order {
     Word,
     Class,
     Rank,
+    /// 参数化排序：块的先后与词内顺序都由 `ScoreModel` 决定（`--score <权重文件>`）。
+    Score,
 }
 
 impl Order {
@@ -319,6 +321,7 @@ impl Order {
             "word" => Some(Order::Word),
             "class" => Some(Order::Class),
             "rank" => Some(Order::Rank),
+            "score" => Some(Order::Score),
             _ => None,
         }
     }
@@ -328,6 +331,7 @@ impl Order {
             Order::Word => "word",
             Order::Class => "class",
             Order::Rank => "rank",
+            Order::Score => "score",
         }
     }
 }
@@ -379,6 +383,8 @@ impl Rules {
             Order::Word => self.for_each_by_word(&mut f),
             Order::Class => self.for_each_by_class(&mut f),
             Order::Rank => self.for_each_by_rank(&mut f),
+            // 没带模型时退回固定块序；带模型走 for_each_scored。
+            Order::Score => self.for_each_by_rank(&mut f),
         }
     }
 
@@ -557,6 +563,255 @@ impl Rules {
             tries += mask_for_each(m, f);
         }
         tries
+    }
+
+    /// 按 `ScoreModel` 排序：块权重降序（同权重按 `rank` 的块序），块内词按频率降序。
+    pub fn for_each_scored<F>(&self, f: &mut F, model: &ScoreModel) -> u64
+    where
+        F: FnMut(&str, &'static str) -> bool,
+    {
+        let words = self.words_by_freq(model);
+        let mut blocks = blocks();
+        blocks.sort_by(|a, b| {
+            let wa = model.weight(a.key());
+            let wb = model.weight(b.key());
+            wb.partial_cmp(&wa)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.rank().cmp(&b.rank()))
+        });
+        let mut tries = 0u64;
+        for block in &blocks {
+            if !self.emit_block(block, &words, f, &mut tries) {
+                return tries;
+            }
+        }
+        tries
+    }
+
+    fn words_by_freq(&self, model: &ScoreModel) -> Vec<&String> {
+        let mut ws: Vec<(usize, &String)> = self.words.iter().enumerate().collect();
+        ws.sort_by(|a, b| {
+            let fa = model.freq.get(a.1.as_str()).copied().unwrap_or(0);
+            let fb = model.freq.get(b.1.as_str()).copied().unwrap_or(0);
+            fb.cmp(&fa).then(a.0.cmp(&b.0))
+        });
+        ws.into_iter().map(|(_, w)| w).collect()
+    }
+
+    fn emit_block<F>(&self, block: &Block, words: &[&String], f: &mut F, tries: &mut u64) -> bool
+    where
+        F: FnMut(&str, &'static str) -> bool,
+    {
+        match block {
+            Block::Variant(v) => {
+                if !self.spec.variants.contains(v) {
+                    return true;
+                }
+                for w in words {
+                    *tries += 1;
+                    if !f(&v.render(w), v.name()) {
+                        return false;
+                    }
+                }
+            }
+            Block::Digits(lo, hi) => {
+                for n in *lo..(*hi).min(self.spec.digit_max) {
+                    for w in words {
+                        *tries += 1;
+                        let s = format!("{}{}", w, n);
+                        if !f(&s, "rule:digits") {
+                            return false;
+                        }
+                    }
+                }
+            }
+            Block::Year => {
+                if let Some((a, b)) = self.spec.years {
+                    for y in (a..=b).rev() {
+                        for w in words {
+                            *tries += 1;
+                            let s = format!("{}{}", w, y);
+                            if !f(&s, "rule:year") {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            Block::Symbol | Block::Sep | Block::Pad4 => {
+                let var = match block {
+                    Block::Symbol => Variant::Symbol,
+                    Block::Sep => Variant::SepDigit,
+                    _ => Variant::Pad4,
+                };
+                if !self.spec.variants.contains(&var) {
+                    return true;
+                }
+                for w in words {
+                    if !emit_expansion(w, var, f, tries) {
+                        return false;
+                    }
+                }
+            }
+            Block::Mask => {
+                if let Some(m) = &self.mask {
+                    *tries += mask_for_each(m, f);
+                }
+            }
+        }
+        true
+    }
+}
+
+/// 打分排序支持的块键。缺省的键按 0 处理（同权重退回 `rank` 的块序）。
+pub const SCORE_KEYS: [&str; 16] = [
+    "v:dict", "v:lower", "v:upper", "v:cap", "v:rev", "v:dup", "v:leet", "d1", "d2", "d3",
+    "year", "symbol", "sep", "d4", "pad4", "mask",
+];
+
+#[derive(Clone, Copy)]
+enum Block {
+    Variant(Variant),
+    Digits(u32, u32),
+    Year,
+    Symbol,
+    Sep,
+    Pad4,
+    Mask,
+}
+
+fn blocks() -> Vec<Block> {
+    let mut out = Vec::with_capacity(16);
+    for v in ALL_VARIANTS {
+        out.push(Block::Variant(v));
+    }
+    out.push(Block::Digits(0, 10));
+    out.push(Block::Digits(10, 100));
+    out.push(Block::Digits(100, 1_000));
+    out.push(Block::Year);
+    out.push(Block::Symbol);
+    out.push(Block::Sep);
+    out.push(Block::Digits(1_000, 10_000));
+    out.push(Block::Pad4);
+    out.push(Block::Mask);
+    out
+}
+
+impl Block {
+    fn key(self) -> &'static str {
+        match self {
+            Block::Variant(v) => match v {
+                Variant::Dict => "v:dict",
+                Variant::Lower => "v:lower",
+                Variant::Upper => "v:upper",
+                Variant::Cap => "v:cap",
+                Variant::Rev => "v:rev",
+                Variant::Dup => "v:dup",
+                Variant::Leet => "v:leet",
+                _ => "v:dict",
+            },
+            Block::Digits(0, 10) => "d1",
+            Block::Digits(10, 100) => "d2",
+            Block::Digits(100, 1_000) => "d3",
+            Block::Digits(_, _) => "d4",
+            Block::Year => "year",
+            Block::Symbol => "symbol",
+            Block::Sep => "sep",
+            Block::Pad4 => "pad4",
+            Block::Mask => "mask",
+        }
+    }
+
+    fn rank(self) -> u32 {
+        match self {
+            Block::Variant(v) => match v {
+                Variant::Dict => 0,
+                Variant::Lower => 1,
+                Variant::Upper => 2,
+                Variant::Cap => 3,
+                Variant::Rev => 4,
+                Variant::Dup => 5,
+                Variant::Leet => 6,
+                _ => 0,
+            },
+            Block::Digits(0, 10) => 10,
+            Block::Digits(10, 100) => 11,
+            Block::Digits(100, 1_000) => 12,
+            Block::Year => 13,
+            Block::Symbol => 14,
+            Block::Sep => 15,
+            Block::Digits(_, _) => 16,
+            Block::Pad4 => 17,
+            Block::Mask => 18,
+        }
+    }
+}
+
+/// 块权重 + 词频。两者都只影响顺序，不改变候选集合。
+#[derive(Clone, Debug, Default)]
+pub struct ScoreModel {
+    pub weights: HashMap<String, f64>,
+    pub freq: HashMap<String, u64>,
+}
+
+impl ScoreModel {
+    pub fn weight(&self, key: &str) -> f64 {
+        self.weights.get(key).copied().unwrap_or(0.0)
+    }
+
+    /// 权重文件：行式 `块键 = 非负浮点`，`#` 起注释。未知键报错，不静默忽略。
+    pub fn parse_weights(text: &str) -> Result<HashMap<String, f64>, String> {
+        let mut out = HashMap::new();
+        for (no, raw) in text.lines().enumerate() {
+            let line = raw.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            let (k, v) = line
+                .split_once('=')
+                .ok_or_else(|| format!("第 {} 行缺少 '='：{}", no + 1, line))?;
+            let key = k.trim();
+            if !SCORE_KEYS.contains(&key) {
+                return Err(format!("第 {} 行：未知块键 {}", no + 1, key));
+            }
+            let w: f64 = v
+                .trim()
+                .parse()
+                .map_err(|_| format!("第 {} 行：权重不是数字", no + 1))?;
+            if !w.is_finite() || w < 0.0 {
+                return Err(format!("第 {} 行：权重必须是非负有限数", no + 1));
+            }
+            out.insert(key.to_string(), w);
+        }
+        Ok(out)
+    }
+
+    /// 词频文件：一行 `词 频次`（空白分隔），`#` 起注释；重复取最大。
+    pub fn parse_freq(text: &str) -> HashMap<String, u64> {
+        let mut out: HashMap<String, u64> = HashMap::new();
+        for raw in text.lines() {
+            let line = raw.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            let mut parts = line.rsplitn(2, char::is_whitespace);
+            let n: u64 = match parts.next().and_then(|s| s.trim().parse().ok()) {
+                Some(n) => n,
+                None => continue,
+            };
+            let word = match parts.next() {
+                Some(w) => w.trim(),
+                None => continue,
+            };
+            if word.is_empty() {
+                continue;
+            }
+            let e = out.entry(word.to_string()).or_insert(0);
+            if n > *e {
+                *e = n;
+            }
+        }
+        out
     }
 }
 
@@ -845,6 +1100,57 @@ mod tests {
         assert!(pos("w1999") < pos("w1000"), "年份块在四位数字块之前");
         assert!(pos("w!") < pos("w1000"), "符号尾巴在四位数字之前");
         assert!(pos("w1000") < pos("w0001"), "四位数字在补零四位之前");
+    }
+
+    #[test]
+    fn score_model_parse_rejects_bad_input() {
+        assert!(ScoreModel::parse_weights("d1 = 1.0\nv:cap = 0.5\n").is_ok());
+        assert!(ScoreModel::parse_weights("nope = 1.0\n").is_err());
+        assert!(ScoreModel::parse_weights("d1 = -1\n").is_err());
+        assert!(ScoreModel::parse_weights("d1 = NaN\n").is_err());
+        let f = ScoreModel::parse_freq("alpha\t3\nbeta 5\n# 注释\n");
+        assert_eq!(f.get("alpha"), Some(&3));
+        assert_eq!(f.get("beta"), Some(&5));
+    }
+
+    #[test]
+    fn scored_order_same_candidates_and_respects_weights() {
+        let mut model = ScoreModel::default();
+        model.weights.insert("d1".to_string(), 5.0);
+        model.freq.insert("b".to_string(), 9);
+        let spec = RuleSpec::preset(Preset::Wide);
+        let r = Rules {
+            words: vec!["a".to_string(), "b".to_string()],
+            spec: spec.clone(),
+            mask: None,
+            order: Order::Score,
+        };
+        let mut seen = Vec::new();
+        let n = r.for_each_scored(
+            &mut |s, v| {
+                seen.push((s.to_string(), v));
+                true
+            },
+            &model,
+        );
+        assert_eq!(n, spec.per_word() * 2);
+        assert_eq!(seen[0].0, "b0", "权重最高的 d1 块先走，块内 b 频率高");
+
+        let mut scored: Vec<String> = seen.iter().map(|(s, _)| s.clone()).collect();
+        scored.sort();
+        let c = Rules {
+            words: vec!["a".to_string(), "b".to_string()],
+            spec,
+            mask: None,
+            order: Order::Class,
+        };
+        let mut class = Vec::new();
+        c.for_each(|s, _| {
+            class.push(s.to_string());
+            true
+        });
+        class.sort();
+        assert_eq!(scored, class, "打分排序的候选集合必须与 class 相同");
     }
 
     #[test]

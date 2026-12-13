@@ -45,10 +45,12 @@
 
 ## 状态
 
-M0 口令审计：**实现完成（多线程 + 外部规则表 + 内存预算）**。M1 前两步已落地：`--order class`（按规则类别铺开）与 `--order rank`（按尾巴常见度分块：1/2/3 位数字 → 年份 → 符号类 → 四位数字 → 补零四位）。评测语料用 `classic` / `wide` 双口径。27 个单元测试，J1–J7 全绿。
+M0 口令审计：**实现完成（多线程 + 外部规则表 + 内存预算）**。M1 三步已落地：`--order class`（按规则类别铺开）、`--order rank`（按尾巴常见度分块）、`--order score`（在合成语料上训练的块权重 + 词频排序，只排候选不造候选）。评测语料用 `classic` / `wide` 双口径，另有 10 seed 稳定性读数。29 个单元测试，J1–J7 全绿。
 
 1000 条 `classic` 合成语料 `full`：单线程 2.77M tries/s、4 线程 9.98M tries/s（3.60×）；命中前猜测数 `word` 55.97M → `class` 4.20M（**13.3×**）→ `rank` 2.39M（**23.4×**）。
-184 词 `wide` 语料上 `full` 只剩 832/1000，缺口精确落在三类尾巴（符号后缀 69、符号+数字 91、补零四位 8）；`--preset wide` 补上后 1000/1000；同一语料 `class` 439.04M → `rank` 166.20M（**2.64×**）。`rank` 只换块的先后，候选多重集合不变（J7），差异只在 `via` 归因（年份本就能被四位数字覆盖，168 / 74 条从 `rule:digits` 改标 `rule:year`）。
+184 词 `wide` 语料上 `full` 只剩 832/1000，缺口精确落在三类尾巴（符号后缀 69、符号+数字 91、补零四位 8）；`--preset wide` 补上后 1000/1000；同一语料 `class` 439.04M → `rank` 166.20M（**2.64×**）。
+多 seed（n=300，seed 1–10）：`rank` 对 `class` 稳定在 **2.44–3.66×**（中位 2.89×），每个 seed 300/300。`score` 用 seed 1–5 训练、seed 6–10 留出评测：对 `class` **3.07–4.63×**（中位 3.92×），比 `rank` 再省 1.26–1.43×（中位 1.36×）。
+所有顺序只换候选先后，候选多重集合不变（J7）；`via` 会在年份/四位数字重叠处改归因（classic 168 条、wide 74 条），恢复结果不变。
 
 读数见 [`docs/results/M0-READINGS.md`](docs/results/M0-READINGS.md)，取舍写在 [`ROADMAP.md`](ROADMAP.md)。
 
@@ -59,7 +61,16 @@ cargo build --release
 python -X utf8 scripts/pwaudit_corpus.py --profile wide --n 1000 --out out\wide.hashes.jsonl --plain out\wide.plain.jsonl --dict-out out\wide.dict
 .\target\release\pwaudit.exe --targets out\wide.hashes.jsonl --dict out\wide.dict --preset wide --order class --jobs 4 --budget-tries 5000000 --i-own-this "自建合成语料" --out out\wide.audit.jsonl
 python -X utf8 scripts/pwaudit_replay.py out\wide.audit.jsonl --plain out\wide.plain.jsonl
+
+# 多 seed 稳定性（seed 1–10，每份 300 条）
+python -X utf8 scripts/pwaudit_seeds.py --seeds 1-10 --n 300 --orders class,rank --jobs 8
+
+# 打分排序：seed 1–5 训练、6–10 留出评测（训练只用明文，产物只是排序参数）
+python -X utf8 scripts/pwaudit_train.py --plain out/seeds/seed1.plain.jsonl ... --dict out/seeds/wide.dict --out-weights out/seeds/score.conf --out-freq out/seeds/freq.tsv
+python -X utf8 scripts/pwaudit_seeds.py --seeds 6-10 --n 300 --orders class,rank,score --jobs 8 --score out/seeds/score.conf
 ```
+
+`--order score` 必须配 `--score <权重文件>`；`--freq <词频文件>` 可选，实测在合成语料上收益为零（略负），默认不传。
 
 规则也可以外置：`--rules out\rules.full.conf`（行式 `variants` / `digit_max` / `years`，见 `src/rules.rs` 的 `RuleSpec::parse`）。掩码默认空间上限 10⁹，超界拒绝，`--mask-max-space` 可显式放宽。
 

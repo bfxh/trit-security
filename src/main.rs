@@ -14,7 +14,7 @@ use std::thread;
 use std::time::Instant;
 
 use pwaudit::metrics::Metrics;
-use pwaudit::rules::{mask_space, Order, Preset, RuleSpec, Rules};
+use pwaudit::rules::{mask_space, Order, Preset, RuleSpec, Rules, ScoreModel};
 use pwaudit::target::{sha256, Algo};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -43,6 +43,8 @@ struct Opt {
     mask: Option<String>,
     mask_max_space: u64,
     order: Order,
+    score: Option<PathBuf>,
+    freq: Option<PathBuf>,
     budget_tries: u64,
     time_limit_ms: u64,
     max_ram_mb: Option<u64>,
@@ -62,6 +64,8 @@ impl Default for Opt {
             mask: None,
             mask_max_space: 1_000_000_000,
             order: Order::Word,
+            score: None,
+            freq: None,
             budget_tries: 1_000_000,
             time_limit_ms: 0,
             max_ram_mb: None,
@@ -210,6 +214,51 @@ fn main() {
         }),
     );
 
+    // 打分排序的模型：权重 + 词频，只影响顺序、不增删候选。
+    let (score_model, score_sha, freq_sha) = if opt.order == Order::Score {
+        let sp = match &opt.score {
+            Some(p) => p.clone(),
+            None => {
+                eprintln!("--order score 需要 --score <权重文件>");
+                exit(2);
+            }
+        };
+        let bytes = std::fs::read(&sp).unwrap_or_else(|e| {
+            eprintln!("读不到权重文件 {}: {}", sp.display(), e);
+            exit(2);
+        });
+        let text = String::from_utf8(bytes.clone()).unwrap_or_else(|_| {
+            eprintln!("权重文件不是 UTF-8：{}", sp.display());
+            exit(2);
+        });
+        let weights = ScoreModel::parse_weights(&text).unwrap_or_else(|e| {
+            eprintln!("权重文件非法（{}）：{}", sp.display(), e);
+            exit(2);
+        });
+        let (freq, freq_sha) = match &opt.freq {
+            Some(p) => {
+                let b = std::fs::read(p).unwrap_or_else(|e| {
+                    eprintln!("读不到词频文件 {}: {}", p.display(), e);
+                    exit(2);
+                });
+                let t = String::from_utf8(b.clone()).unwrap_or_else(|_| {
+                    eprintln!("词频文件不是 UTF-8：{}", p.display());
+                    exit(2);
+                });
+                (ScoreModel::parse_freq(&t), Some(pwaudit::target::hex(&sha256(&b))))
+            }
+            None => (Default::default(), None),
+        };
+        (
+            Some(ScoreModel { weights, freq }),
+            Some(pwaudit::target::hex(&sha256(&bytes))),
+            freq_sha,
+        )
+    } else {
+        (None, None, None)
+    };
+    let score_model = Arc::new(score_model);
+
     let mut out = File::create(&out_path).unwrap_or_else(|e| {
         eprintln!("写不了台账 {}: {}", out_path.display(), e);
         exit(2);
@@ -223,13 +272,21 @@ fn main() {
         Some(v) => format!("\"{}\"", v),
         None => "null".to_string(),
     };
+    let score_sha_json = match &score_sha {
+        Some(v) => format!("\"{}\"", v),
+        None => "null".to_string(),
+    };
+    let freq_sha_json = match &freq_sha {
+        Some(v) => format!("\"{}\"", v),
+        None => "null".to_string(),
+    };
     let ram_json = match opt.max_ram_mb {
         Some(v) => v.to_string(),
         None => "null".to_string(),
     };
     writeln!(
         out,
-        "{{\"schema\":\"pwaudit/1\",\"kind\":\"meta\",\"targets_sha256\":\"{}\",\"dict_sha256\":\"{}\",\"rules_sha256\":{},\"auth\":\"{}\",\"preset\":\"{}\",\"order\":\"{}\",\"mask\":{},\"mask_max_space\":{},\"budget_tries\":{},\"budget_time_ms\":{},\"max_ram_mb\":{},\"jobs\":{}}}",
+        "{{\"schema\":\"pwaudit/1\",\"kind\":\"meta\",\"targets_sha256\":\"{}\",\"dict_sha256\":\"{}\",\"rules_sha256\":{},\"auth\":\"{}\",\"preset\":\"{}\",\"order\":\"{}\",\"mask\":{},\"mask_max_space\":{},\"budget_tries\":{},\"budget_time_ms\":{},\"max_ram_mb\":{},\"jobs\":{},\"score_sha256\":{},\"freq_sha256\":{}}}",
         targets_sha,
         dict_sha,
         rules_sha_json,
@@ -241,7 +298,9 @@ fn main() {
         opt.budget_tries,
         opt.time_limit_ms,
         ram_json,
-        jobs
+        jobs,
+        score_sha_json,
+        freq_sha_json
     )
     .ok();
 
@@ -280,6 +339,7 @@ fn main() {
         let rules = Arc::clone(&rules);
         let next = Arc::clone(&next);
         let collected = Arc::clone(&collected);
+        let score_model = Arc::clone(&score_model);
         let budget_tries = opt.budget_tries;
         handles.push(thread::spawn(move || loop {
             let i = next.fetch_add(1, Ordering::SeqCst);
@@ -287,6 +347,7 @@ fn main() {
                 break;
             }
             let started_one = Instant::now();
+            let model_ref = score_model.as_ref().as_ref();
             let outcome = match &items[i] {
                 Err(reason) => Outcome {
                     verdict: Verdict::Unknown,
@@ -296,7 +357,7 @@ fn main() {
                     budget_hit: None,
                     reason: Some(*reason),
                 },
-                Ok(target) => audit_target(target, &rules, budget_tries, deadline),
+                Ok(target) => audit_target(target, &rules, model_ref, budget_tries, deadline),
             };
             let elapsed_ms = started_one.elapsed().as_millis() as u64;
             collected.lock().unwrap().push((i, outcome, elapsed_ms));
@@ -473,6 +534,7 @@ fn json_escape(s: &str) -> String {
 fn audit_target(
     target: &Target,
     rules: &Rules,
+    model: Option<&ScoreModel>,
     budget_tries: u64,
     deadline: Option<Instant>,
 ) -> Outcome {
@@ -512,7 +574,7 @@ fn audit_target(
     let mut via: Option<&'static str> = None;
     let mut budget_hit: Option<&'static str> = None;
 
-    rules.for_each(|cand, r| {
+    let mut visit = |cand: &str, r: &'static str| -> bool {
         if let Some(dl) = deadline {
             if n % 4096 == 0 && Instant::now() >= dl {
                 budget_hit = Some("time");
@@ -530,7 +592,15 @@ fn audit_target(
             return false;
         }
         true
-    });
+    };
+    match model {
+        Some(m) => {
+            rules.for_each_scored(&mut visit, m);
+        }
+        None => {
+            rules.for_each(&mut visit);
+        }
+    }
 
     if let Some(p) = found {
         Outcome {
@@ -563,7 +633,7 @@ fn parse_args() -> Opt {
     if args.len() <= 1 {
         eprintln!(
             "用法：pwaudit --targets <jsonl|tsv> --dict <词表> --out <台账> --i-own-this \"<授权声明>\"\n\
-             \x20      [--preset dict|basic|full|wide] [--rules <规则文件>] [--order word|class|rank]\n\
+             \x20      [--preset dict|basic|full|wide] [--rules <规则文件>] [--order word|class|rank|score] [--score <权重>] [--freq <词频>]\n\
              \x20      [--mask '?l?l?d?d'] [--mask-max-space N]\n\
              \x20      [--budget-tries N] [--time-limit-ms N] [--max-ram-mb N] [--jobs N] [--expect-sha256 <hex>]"
         );
@@ -598,10 +668,12 @@ fn parse_args() -> Opt {
             "--order" => {
                 let v = val();
                 opt.order = Order::parse(&v).unwrap_or_else(|| {
-                    eprintln!("--order 只接受 word / class / rank");
+                    eprintln!("--order 只接受 word / class / rank / score");
                     exit(2);
                 })
             }
+            "--score" => opt.score = Some(PathBuf::from(val())),
+            "--freq" => opt.freq = Some(PathBuf::from(val())),
             "--budget-tries" => {
                 let v = val();
                 opt.budget_tries = v.parse().unwrap_or_else(|_| {
@@ -638,7 +710,7 @@ fn parse_args() -> Opt {
             "--preset" => {
                 let v = val();
                 opt.preset = Preset::parse(&v).unwrap_or_else(|| {
-                    eprintln!("--preset 只接受 dict / basic / full");
+                    eprintln!("--preset 只接受 dict / basic / full / wide");
                     exit(2);
                 })
             }
