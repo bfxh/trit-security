@@ -62,9 +62,11 @@ M0 实际落在本仓根目录的 `src/`（独立 crate，不占主仓 cargo wor
    - 字典：本地词表按行读，UTF-8，去重保序；
    - 变异：大小写三档、后缀数字 `0..9999`、年份 `1900..2099`、leet 替换（`a→@4 e→3 i→1 o→0 s→$5`）、反转与重复；
    - 掩码：`?l/?u/?d/?s` 子集，**带显式空间上界**，超界拒绝而不是悄悄截断；
-   - 规则集：M0 用预设 `--preset dict|basic|full`（纯字典 / +后缀数字 0..99 / +后缀数字 0..9999 与年份），
-     规则写在 `rules.rs` 并逐条单测；不做外部规则表，少一个规则注入面。
-3. **main.rs**：预算 `--budget-tries`、`--time-limit-ms` 两件；任一预算耗尽立即收敛为 `NotWithinBudget`，台账 `budget_hit` 写清是哪个预算先耗光。M0 固定单线程（`--jobs 1`）：并行会让 `tries` 随调度漂移、破坏 J2，确定性分片留 M1；`--max-ram-mb` 同样留 M1（候选流式生成，M0 无大缓冲）。
+   - 规则集：预设 `--preset dict|basic|full`（纯字典 / +后缀数字 0..99 / +后缀数字 0..9999 与年份），
+     也可用 `--rules <path>` 外置：行式 `key = value`（`variants`、`digit_max`、`years`），
+     不引第三方 TOML 解析器以保持零依赖；未知键 / 未知变体 / 重复变体 / 越界区间一律报错。
+3. **main.rs**：预算三件——`--budget-tries`、`--time-limit-ms` 收敛为 `NotWithinBudget`（`budget_hit` 写清是哪个先耗光）；`--max-ram-mb` 在运行前按「清单 + 词表 + 规则文件 + 每线程 1 MiB」估峰值，超限退出 3——内存不足是运行级拒绝，不伪装成 `NotWithinBudget`。
+   并行用 `--jobs N` **按目标分片**（一个目标只由一个线程跑完，结果按输入顺序落台账）：按候选分片会让 `tries` 随调度漂移、破坏 J2；按目标分片时 1 线程与 N 线程的目标行逐字段一致，已实测。
 4. **metrics.rs**：`tries/s`、单目标耗时 p50/p90、命中按规则归因（哪条规则贡献了多少命中）。
 5. **台账**：`audit.jsonl`，schema `pwaudit/1`，一行一目标：
 
@@ -95,8 +97,8 @@ python -X utf8 scripts/pwaudit_corpus.py --n 1000 --out out/corpus1k.jsonl --pla
 
 # 2. 跑审计（--i-own-this 必填）
 cargo build --release
-.\target\release\pwaudit.exe --targets out\corpus1k.jsonl --dict out\demo.dict --preset full `
-  --budget-tries 5000000 --time-limit-ms 600000 `
+.\target\release\pwaudit.exe --targets out\corpus1k.jsonl --dict out\demo.dict --preset full --jobs 4 `
+  --budget-tries 5000000 --time-limit-ms 600000 --max-ram-mb 512 `
   --i-own-this "自建合成语料，用于本仓评测" --out out\audit.1k.jsonl
 
 # 3. 台账复核：逐条重算判定与 sha256
@@ -115,7 +117,8 @@ M0 实测读数与逐条证据见 [`../results/M0-READINGS.md`](../results/M0-RE
 - **不覆盖慢哈希**：bcrypt / scrypt / argon2 一律 `Unknown`，成本模型与并行策略都未做。
 - **生成式猜测模型（M1）只在设计里**：若做，只允许在公开/合成语料上训练与评测，只对确定性规则已生成的候选做**排序**，不生成新候选、不接真实清单；这条要写死在模块入口的参数校验里，不是写在文档里。
 - **规则集只到 M0 手写集合**：未做大规模搜索/调参，规则贡献度读数只作诊断，不作强度结论。
-- **未做并行与内存预算**：`--jobs` 固定 1、`--max-ram-mb` 未实现，理由见 ROADMAP「明确没做的三件」。
+- **并行只到目标级**：候选级并行没做（会让 `tries` 随调度漂移、破坏 J2）；`--jobs` 的加速比受清单条数与单条耗时分布限制。
+- **内存预算按输入估峰值**：不做运行中 RSS 采样，峰值主要由清单 / 词表规模与线程数决定。
 - **未与 hashcat 并排**：本机未装，J4 只有绝对值，按判据标「不可比」。
 
 ## 7. 与主仓边界的对齐

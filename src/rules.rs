@@ -1,8 +1,221 @@
 //! 候选生成：字典 / 变异 / 掩码。全部确定、可枚举、可算总数。
+//!
+//! 规则来源两处：预设（`--preset dict|basic|full`）与外部规则文件（`--rules <path>`，
+//! 行式 `key = value` 格式，见 `RuleSpec::parse` 的文档注释）。
 
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Variant {
+    Dict,
+    Lower,
+    Upper,
+    Cap,
+    Rev,
+    Dup,
+    Leet,
+}
+
+impl Variant {
+    pub fn name(self) -> &'static str {
+        match self {
+            Variant::Dict => "dict",
+            Variant::Lower => "dict:lower",
+            Variant::Upper => "dict:upper",
+            Variant::Cap => "dict:cap",
+            Variant::Rev => "dict:rev",
+            Variant::Dup => "dict:dup",
+            Variant::Leet => "rule:leet",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "dict" => Some(Variant::Dict),
+            "lower" => Some(Variant::Lower),
+            "upper" => Some(Variant::Upper),
+            "cap" => Some(Variant::Cap),
+            "rev" => Some(Variant::Rev),
+            "dup" => Some(Variant::Dup),
+            "leet" => Some(Variant::Leet),
+            _ => None,
+        }
+    }
+
+    fn render(self, w: &str) -> String {
+        match self {
+            Variant::Dict => w.to_string(),
+            Variant::Lower => w.to_lowercase(),
+            Variant::Upper => w.to_uppercase(),
+            Variant::Cap => {
+                let mut chars = w.chars();
+                match chars.next() {
+                    Some(c) => {
+                        let mut s = c.to_uppercase().to_string();
+                        s.push_str(&chars.as_str().to_lowercase());
+                        s
+                    }
+                    None => String::new(),
+                }
+            }
+            Variant::Rev => w.chars().rev().collect(),
+            Variant::Dup => format!("{}{}", w, w),
+            Variant::Leet => leetify(w),
+        }
+    }
+}
+
+const ALL_VARIANTS: [Variant; 7] = [
+    Variant::Dict,
+    Variant::Lower,
+    Variant::Upper,
+    Variant::Cap,
+    Variant::Rev,
+    Variant::Dup,
+    Variant::Leet,
+];
+
+/// 一条规则的全部参数：开哪些变体、后缀数字上界、年份区间（闭区间）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuleSpec {
+    pub variants: Vec<Variant>,
+    pub digit_max: u32,
+    pub years: Option<(u32, u32)>,
+}
+
+impl Default for RuleSpec {
+    fn default() -> Self {
+        RuleSpec {
+            variants: ALL_VARIANTS.to_vec(),
+            digit_max: 100,
+            years: None,
+        }
+    }
+}
+
+impl RuleSpec {
+    pub fn preset(p: Preset) -> Self {
+        match p {
+            Preset::Dict => RuleSpec {
+                variants: ALL_VARIANTS.to_vec(),
+                digit_max: 0,
+                years: None,
+            },
+            Preset::Basic => RuleSpec {
+                variants: ALL_VARIANTS.to_vec(),
+                digit_max: 100,
+                years: None,
+            },
+            Preset::Full => RuleSpec {
+                variants: ALL_VARIANTS.to_vec(),
+                digit_max: 10_000,
+                years: Some((1900, 2099)),
+            },
+        }
+    }
+
+    /// 每个词的候选数（不含掩码）。
+    pub fn per_word(&self) -> u64 {
+        let year_n = match self.years {
+            Some((a, b)) => (b - a + 1) as u64,
+            None => 0,
+        };
+        self.variants.len() as u64 + self.digit_max as u64 + year_n
+    }
+
+    /// 外部规则文件解析：行式 `key = value`，`#` 起注释，空行忽略。
+    ///
+    /// ```text
+    /// # 只认这三个键；缺的键取默认（全变体 / 100 / 无年份）
+    /// variants  = dict, lower, upper, cap, rev, dup, leet
+    /// digit_max = 10000
+    /// years     = 1900-2099      # 或 years = off
+    /// ```
+    ///
+    /// 未知键、未知变体、重复变体、越界区间一律报错——不静默取默认。
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let mut spec = RuleSpec {
+            variants: Vec::new(),
+            digit_max: 100,
+            years: None,
+        };
+        let mut seen_variants = false;
+        for (no, raw) in text.lines().enumerate() {
+            let line = raw.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            let (k, v) = line
+                .split_once('=')
+                .ok_or_else(|| format!("第 {} 行缺少 '='：{}", no + 1, raw.trim()))?;
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            match key.as_str() {
+                "variants" => {
+                    if seen_variants {
+                        return Err(format!("第 {} 行：variants 重复定义", no + 1));
+                    }
+                    seen_variants = true;
+                    let mut out = Vec::new();
+                    let mut dup = HashSet::new();
+                    for part in val.split(',') {
+                        let p = part.trim();
+                        if p.is_empty() {
+                            return Err(format!("第 {} 行：变体列表里有空项", no + 1));
+                        }
+                        let var =
+                            Variant::parse(p).ok_or_else(|| format!("第 {} 行：未知变体 {}", no + 1, p))?;
+                        if !dup.insert(var.name()) {
+                            return Err(format!("第 {} 行：变体 {} 重复", no + 1, p));
+                        }
+                        out.push(var);
+                    }
+                    if out.is_empty() {
+                        return Err(format!("第 {} 行：变体列表为空", no + 1));
+                    }
+                    spec.variants = out;
+                }
+                "digit_max" => {
+                    let n: u32 = val
+                        .parse()
+                        .map_err(|_| format!("第 {} 行：digit_max 需要非负整数", no + 1))?;
+                    if n > 10_000_000 {
+                        return Err(format!("第 {} 行：digit_max {} 超过 1e7 上限", no + 1, n));
+                    }
+                    spec.digit_max = n;
+                }
+                "years" => {
+                    if val.eq_ignore_ascii_case("off") || val == "0" {
+                        spec.years = None;
+                    } else {
+                        let (a, b) = val
+                            .split_once('-')
+                            .ok_or_else(|| format!("第 {} 行：years 需要 a-b 或 off", no + 1))?;
+                        let a: u32 = a
+                            .trim()
+                            .parse()
+                            .map_err(|_| format!("第 {} 行：years 起点不是整数", no + 1))?;
+                        let b: u32 = b
+                            .trim()
+                            .parse()
+                            .map_err(|_| format!("第 {} 行：years 终点不是整数", no + 1))?;
+                        if !(1000..=9999).contains(&a) || !(1000..=9999).contains(&b) || a > b {
+                            return Err(format!("第 {} 行：years 区间非法 {}", no + 1, val));
+                        }
+                        spec.years = Some((a, b));
+                    }
+                }
+                other => return Err(format!("第 {} 行：未知键 {}", no + 1, other)),
+            }
+        }
+        if !seen_variants {
+            spec.variants = ALL_VARIANTS.to_vec();
+        }
+        Ok(spec)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Preset {
@@ -10,7 +223,7 @@ pub enum Preset {
     Dict,
     /// 字典 + 轻变异（后缀数字 0..100）
     Basic,
-    /// 字典 + 重变异（后缀数字 0..10000 + 年份 1900..2100）
+    /// 字典 + 重变异（后缀数字 0..10000 + 年份 1900..2099）
     Full,
 }
 
@@ -31,28 +244,16 @@ impl Preset {
             Preset::Full => "full",
         }
     }
-
-    fn digit_max(self) -> u32 {
-        match self {
-            Preset::Dict => 0,
-            Preset::Basic => 100,
-            Preset::Full => 10_000,
-        }
-    }
-
-    fn years(self) -> bool {
-        matches!(self, Preset::Full)
-    }
 }
 
 pub struct Rules {
     pub words: Vec<String>,
-    pub preset: Preset,
+    pub spec: RuleSpec,
     pub mask: Option<String>,
 }
 
 impl Rules {
-    pub fn load(path: &Path, preset: Preset, mask: Option<String>) -> std::io::Result<Self> {
+    pub fn load(path: &Path, spec: RuleSpec, mask: Option<String>) -> std::io::Result<Self> {
         let text = fs::read_to_string(path)?;
         let mut seen = HashSet::new();
         let mut words = Vec::new();
@@ -65,15 +266,12 @@ impl Rules {
                 words.push(w.to_string());
             }
         }
-        Ok(Rules { words, preset, mask })
+        Ok(Rules { words, spec, mask })
     }
 
     /// 候选总数上界（用于预算规划，不做分配）。
     pub fn estimate(&self) -> u64 {
-        let per_word = 7u64
-            + self.preset.digit_max() as u64
-            + if self.preset.years() { 200 } else { 0 };
-        let mut total = (self.words.len() as u64).saturating_mul(per_word);
+        let mut total = (self.words.len() as u64).saturating_mul(self.spec.per_word());
         if let Some(m) = &self.mask {
             total = total.saturating_add(mask_space(m).unwrap_or(0));
         }
@@ -87,35 +285,14 @@ impl Rules {
     {
         let mut tries = 0u64;
         for w in &self.words {
-            let lower = w.to_lowercase();
-            let upper = w.to_uppercase();
-            let mut cap = String::new();
-            let mut chars = w.chars();
-            if let Some(c) = chars.next() {
-                cap.extend(c.to_uppercase());
-                cap.push_str(&chars.as_str().to_lowercase());
-            }
-            let rev: String = w.chars().rev().collect();
-            let dup = format!("{}{}", w, w);
-            let leet = leetify(w);
-
-            let variants: [(&str, &'static str); 7] = [
-                (w.as_str(), "dict"),
-                (lower.as_str(), "dict:lower"),
-                (upper.as_str(), "dict:upper"),
-                (cap.as_str(), "dict:cap"),
-                (rev.as_str(), "dict:rev"),
-                (dup.as_str(), "dict:dup"),
-                (leet.as_str(), "rule:leet"),
-            ];
-            for (s, via) in variants {
+            for var in &self.spec.variants {
                 tries += 1;
-                if !f(s, via) {
+                if !f(&var.render(w), var.name()) {
                     return tries;
                 }
             }
 
-            for n in 0..self.preset.digit_max() {
+            for n in 0..self.spec.digit_max {
                 tries += 1;
                 let s = format!("{}{}", w, n);
                 if !f(&s, "rule:digits") {
@@ -123,8 +300,8 @@ impl Rules {
                 }
             }
 
-            if self.preset.years() {
-                for y in 1900u32..2100u32 {
+            if let Some((a, b)) = self.spec.years {
+                for y in a..=b {
                     tries += 1;
                     let s = format!("{}{}", w, y);
                     if !f(&s, "rule:year") {
@@ -208,13 +385,7 @@ where
     let mut tries = 0u64;
     let mut buf = String::new();
 
-    fn rec<F>(
-        slots: &[Slot],
-        idx: usize,
-        buf: &mut String,
-        f: &mut F,
-        tries: &mut u64,
-    ) -> bool
+    fn rec<F>(slots: &[Slot], idx: usize, buf: &mut String, f: &mut F, tries: &mut u64) -> bool
     where
         F: FnMut(&str, &'static str) -> bool,
     {
@@ -254,7 +425,7 @@ mod tests {
     fn rules(words: &[&str], preset: Preset) -> Rules {
         Rules {
             words: words.iter().map(|s| s.to_string()).collect(),
-            preset,
+            spec: RuleSpec::preset(preset),
             mask: None,
         }
     }
@@ -284,6 +455,71 @@ mod tests {
     }
 
     #[test]
+    fn preset_specs_match_presets() {
+        for p in [Preset::Dict, Preset::Basic, Preset::Full] {
+            let s = RuleSpec::preset(p);
+            assert_eq!(s.variants.len(), 7);
+            assert_eq!(s.per_word(), rules(&["w"], p).estimate());
+            let _ = p.name();
+        }
+    }
+
+    #[test]
+    fn rules_file_full_equals_preset_full() {
+        let text = "variants = dict, lower, upper, cap, rev, dup, leet\n\
+                    digit_max = 10000\n\
+                    years = 1900-2099\n";
+        let spec = RuleSpec::parse(text).unwrap();
+        assert_eq!(spec, RuleSpec::preset(Preset::Full));
+        assert_eq!(spec.per_word(), 7 + 10_000 + 200);
+    }
+
+    #[test]
+    fn rules_file_defaults_and_off() {
+        let spec = RuleSpec::parse("# 空文件也合法\nyears = off\n").unwrap();
+        assert_eq!(spec.variants.len(), 7);
+        assert_eq!(spec.digit_max, 100);
+        assert_eq!(spec.years, None);
+    }
+
+    #[test]
+    fn rules_file_rejects_bad_input() {
+        assert!(RuleSpec::parse("bogus = 1\n").is_err());
+        assert!(RuleSpec::parse("variants = dict, nope\n").is_err());
+        assert!(RuleSpec::parse("variants = dict, dict\n").is_err());
+        assert!(RuleSpec::parse("years = 2099-1900\n").is_err());
+        assert!(RuleSpec::parse("years = 1900\n").is_err());
+        assert!(RuleSpec::parse("digit_max = -1\n").is_err());
+        assert!(RuleSpec::parse("digit_max = 10000001\n").is_err());
+        assert!(RuleSpec::parse("variants = dict\nvariants = cap\n").is_err());
+    }
+
+    #[test]
+    fn custom_spec_generation_respects_switch() {
+        let spec =
+            RuleSpec::parse("variants = dict, cap\ndigit_max = 3\nyears = 1900-1901\n").unwrap();
+        let r = Rules {
+            words: vec!["ab".to_string()],
+            spec: spec.clone(),
+            mask: None,
+        };
+        let mut seen = Vec::new();
+        let n = r.for_each(|s, via| {
+            seen.push((s.to_string(), via));
+            true
+        });
+        assert_eq!(n, spec.per_word());
+        assert_eq!(seen[0].1, "dict");
+        assert_eq!(seen[1].1, "dict:cap");
+        assert_eq!(seen[2].1, "rule:digits");
+        assert_eq!(seen[2].0, "ab0");
+        assert_eq!(seen[3].0, "ab1");
+        assert_eq!(seen[4].0, "ab2");
+        assert_eq!(seen[5].0, "ab1900");
+        assert_eq!(seen[6].0, "ab1901");
+    }
+
+    #[test]
     fn mask_space_math() {
         assert_eq!(mask_space("?l?l?d?d"), Some(26 * 26 * 10 * 10));
         assert_eq!(mask_space("?d?d"), Some(100));
@@ -292,19 +528,14 @@ mod tests {
 
     #[test]
     fn mask_enumeration_is_complete() {
-        let mut n = 0u64;
         let mut buf = String::new();
-        let slots = mask_slots("?d?d").unwrap();
         let mut f = |s: &str, _| {
             buf.push_str(s);
             buf.push(',');
             true
         };
         let tries = mask_for_each("?d?d", &mut f);
-        let _ = slots;
         assert_eq!(tries, 100);
         assert!(buf.starts_with("00,01,"));
-        n += 1;
-        assert_eq!(n, 1);
     }
 }

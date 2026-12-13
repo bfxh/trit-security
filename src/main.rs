@@ -1,13 +1,20 @@
 //! CLI：pwaudit —— 离线口令审计（三值判定、可复算台账）。
+//!
+//! 并行口径：`--jobs N` 按**目标**分片（一个目标只由一个线程处理），不是按候选分片。
+//! 这样每个目标的 `tries` 与单线程完全一致，台账可逐字节复算；按候选分片会让
+//! `tries` 随调度漂移，直接破坏 J2。
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::exit;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::Instant;
 
 use pwaudit::metrics::Metrics;
-use pwaudit::rules::{Preset, Rules};
+use pwaudit::rules::{Preset, RuleSpec, Rules};
 use pwaudit::target::{sha256, Algo};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -31,10 +38,12 @@ struct Opt {
     targets: Option<PathBuf>,
     out: Option<PathBuf>,
     dict: Option<PathBuf>,
+    rules: Option<PathBuf>,
     preset: Preset,
     mask: Option<String>,
     budget_tries: u64,
     time_limit_ms: u64,
+    max_ram_mb: Option<u64>,
     jobs: usize,
     auth: Option<String>,
     expect_sha: Option<String>,
@@ -46,10 +55,12 @@ impl Default for Opt {
             targets: None,
             out: None,
             dict: None,
+            rules: None,
             preset: Preset::Basic,
             mask: None,
             budget_tries: 1_000_000,
             time_limit_ms: 0,
+            max_ram_mb: None,
             jobs: 1,
             auth: None,
             expect_sha: None,
@@ -103,9 +114,7 @@ fn main() {
             exit(2);
         }
     };
-    if opt.jobs != 1 {
-        eprintln!("注意：M0 单线程，--jobs {} 按 1 执行", opt.jobs);
-    }
+    let jobs = opt.jobs.clamp(1, 256);
 
     let targets_bytes = std::fs::read(&targets_path).unwrap_or_else(|e| {
         eprintln!("读不到清单 {}: {}", targets_path.display(), e);
@@ -115,10 +124,50 @@ fn main() {
         eprintln!("读不到词表 {}: {}", dict_path.display(), e);
         exit(2);
     });
+
     // J6：清单里出现 URL 形态直接拒绝——本模块没有网络栈。
     if targets_bytes.windows(3).any(|w| w == b"://") {
         eprintln!("清单里出现 URL 形态，拒绝执行（J6：不做在线）");
         exit(3);
+    }
+
+    // 规则来源：外部文件优先，否则用预设。
+    let (spec, rules_sha, preset_name, rules_bytes) = match &opt.rules {
+        Some(p) => {
+            let bytes = std::fs::read(p).unwrap_or_else(|e| {
+                eprintln!("读不到规则文件 {}: {}", p.display(), e);
+                exit(2);
+            });
+            let text = String::from_utf8(bytes.clone()).unwrap_or_else(|_| {
+                eprintln!("规则文件不是 UTF-8：{}", p.display());
+                exit(2);
+            });
+            let spec = RuleSpec::parse(&text).unwrap_or_else(|e| {
+                eprintln!("规则文件非法（{}）：{}", p.display(), e);
+                exit(2);
+            });
+            let sha = pwaudit::target::hex(&sha256(&bytes));
+            (spec, Some(sha), "custom".to_string(), bytes.len() as u64)
+        }
+        None => (RuleSpec::preset(opt.preset), None, opt.preset.name().to_string(), 0u64),
+    };
+
+    // 内存预算：候选流式生成，峰值不随候选空间增长；这里管的是输入规模 + 线程缓冲。
+    if let Some(cap_mb) = opt.max_ram_mb {
+        let est = targets_bytes.len() as u64
+            + dict_bytes.len() as u64
+            + rules_bytes
+            + (jobs as u64) * (1 << 20);
+        if est > cap_mb.saturating_mul(1 << 20) {
+            eprintln!(
+                "内存预算不足：预估峰值 {:.1} MiB > --max-ram-mb {} MiB（清单 {:.1} MiB / 词表 {:.1} MiB / 每线程 1 MiB）",
+                est as f64 / (1024.0 * 1024.0),
+                cap_mb,
+                targets_bytes.len() as f64 / (1024.0 * 1024.0),
+                dict_bytes.len() as f64 / (1024.0 * 1024.0)
+            );
+            exit(3);
+        }
     }
 
     let targets_sha = pwaudit::target::hex(&sha256(&targets_bytes));
@@ -131,10 +180,12 @@ fn main() {
         }
     }
 
-    let rules = Rules::load(&dict_path, opt.preset, opt.mask.clone()).unwrap_or_else(|e| {
-        eprintln!("词表解析失败: {}", e);
-        exit(2);
-    });
+    let rules = Arc::new(
+        Rules::load(&dict_path, spec, opt.mask.clone()).unwrap_or_else(|e| {
+            eprintln!("词表解析失败: {}", e);
+            exit(2);
+        }),
+    );
 
     let mut out = File::create(&out_path).unwrap_or_else(|e| {
         eprintln!("写不了台账 {}: {}", out_path.display(), e);
@@ -145,58 +196,104 @@ fn main() {
         Some(m) => format!("\"{}\"", json_escape(m)),
         None => "null".to_string(),
     };
+    let rules_sha_json = match &rules_sha {
+        Some(v) => format!("\"{}\"", v),
+        None => "null".to_string(),
+    };
+    let ram_json = match opt.max_ram_mb {
+        Some(v) => v.to_string(),
+        None => "null".to_string(),
+    };
     writeln!(
         out,
-        "{{\"schema\":\"pwaudit/1\",\"kind\":\"meta\",\"targets_sha256\":\"{}\",\"dict_sha256\":\"{}\",\"auth\":\"{}\",\"preset\":\"{}\",\"mask\":{},\"budget_tries\":{},\"budget_time_ms\":{},\"jobs\":1}}",
+        "{{\"schema\":\"pwaudit/1\",\"kind\":\"meta\",\"targets_sha256\":\"{}\",\"dict_sha256\":\"{}\",\"rules_sha256\":{},\"auth\":\"{}\",\"preset\":\"{}\",\"mask\":{},\"budget_tries\":{},\"budget_time_ms\":{},\"max_ram_mb\":{},\"jobs\":{}}}",
         targets_sha,
         dict_sha,
+        rules_sha_json,
         json_escape(&auth),
-        opt.preset.name(),
+        preset_name,
         mask_json,
         opt.budget_tries,
-        opt.time_limit_ms
+        opt.time_limit_ms,
+        ram_json,
+        jobs
     )
     .ok();
+
+    // 先按文件顺序解析全部目标；并行阶段只处理，不决定顺序。
+    let items: Vec<Result<Target, &'static str>> = {
+        let reader = BufReader::new(targets_bytes.as_slice());
+        let mut v = Vec::new();
+        for line in reader.lines() {
+            let line = match line {
+                Ok(l) => l,
+                Err(_) => continue,
+            };
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            v.push(parse_target(t));
+        }
+        v
+    };
+    let items = Arc::new(items);
 
     let deadline = if opt.time_limit_ms > 0 {
         Some(Instant::now() + std::time::Duration::from_millis(opt.time_limit_ms))
     } else {
         None
     };
+    let next = Arc::new(AtomicUsize::new(0));
+    let collected: Arc<Mutex<Vec<(usize, Outcome, u64)>>> =
+        Arc::new(Mutex::new(Vec::with_capacity(items.len())));
 
-    let reader = BufReader::new(targets_bytes.as_slice());
+    let started = Instant::now();
+    let mut handles = Vec::with_capacity(jobs);
+    for _ in 0..jobs {
+        let items = Arc::clone(&items);
+        let rules = Arc::clone(&rules);
+        let next = Arc::clone(&next);
+        let collected = Arc::clone(&collected);
+        let budget_tries = opt.budget_tries;
+        handles.push(thread::spawn(move || loop {
+            let i = next.fetch_add(1, Ordering::SeqCst);
+            if i >= items.len() {
+                break;
+            }
+            let started_one = Instant::now();
+            let outcome = match &items[i] {
+                Err(reason) => Outcome {
+                    verdict: Verdict::Unknown,
+                    found: None,
+                    via: None,
+                    tries: 0,
+                    budget_hit: None,
+                    reason: Some(*reason),
+                },
+                Ok(target) => audit_target(target, &rules, budget_tries, deadline),
+            };
+            let elapsed_ms = started_one.elapsed().as_millis() as u64;
+            collected.lock().unwrap().push((i, outcome, elapsed_ms));
+        }));
+    }
+    for h in handles {
+        h.join().ok();
+    }
+    let mut rows = {
+        let mut g = collected.lock().unwrap();
+        std::mem::take(&mut *g)
+    };
+    rows.sort_by_key(|(i, _, _)| *i);
+
     let mut counts = [0u64; 3];
     let mut total_tries = 0u64;
-    let mut elapsed_ms_values: Vec<u64> = Vec::new();
+    let mut elapsed_ms_values: Vec<u64> = Vec::with_capacity(rows.len());
     let mut all = Metrics::default();
-    let started = Instant::now();
 
-    for line in reader.lines() {
-        let line = match line {
-            Ok(l) => l,
-            Err(_) => continue,
-        };
-        let t = line.trim();
-        if t.is_empty() || t.starts_with('#') {
-            continue;
-        }
-
-        let parsed = parse_target(t);
-        let started_one = Instant::now();
-        let outcome = match parsed {
-            Err(reason) => Outcome {
-                verdict: Verdict::Unknown,
-                found: None,
-                via: None,
-                tries: 0,
-                budget_hit: None,
-                reason: Some(reason),
-            },
-            Ok(ref target) => audit_target(target, &rules, &auth, opt.budget_tries, deadline),
-        };
-        let elapsed_ms = started_one.elapsed().as_millis() as u64;
-        elapsed_ms_values.push(elapsed_ms);
-
+    for (i, outcome, elapsed_ms) in &rows {
+        let parsed = &items[*i];
+        elapsed_ms_values.push(*elapsed_ms);
         counts[match outcome.verdict {
             Verdict::Cracked => 0,
             Verdict::NotWithinBudget => 1,
@@ -229,18 +326,8 @@ fn main() {
         writeln!(
             out,
             "{{\"schema\":\"pwaudit/1\",\"id\":\"{}\",\"algo\":\"{}\",\"verdict\":\"{}\",\"found_sha256\":{},\"length\":{},\"via\":{},\"tries\":{},\"elapsed_ms\":{},\"budget_hit\":{},\"reason\":{}}}",
-            json_escape(
-                parsed
-                    .as_ref()
-                    .map(|t| t.id.as_str())
-                    .unwrap_or("(bad-input)")
-            ),
-            json_escape(
-                parsed
-                    .as_ref()
-                    .map(|t| t.algo_raw.as_str())
-                    .unwrap_or("(bad-input)")
-            ),
+            json_escape(parsed.as_ref().map(|t| t.id.as_str()).unwrap_or("(bad-input)")),
+            json_escape(parsed.as_ref().map(|t| t.algo_raw.as_str()).unwrap_or("(bad-input)")),
             outcome.verdict.as_str(),
             found_json,
             len_json,
@@ -265,15 +352,18 @@ fn main() {
     }
 
     let total_ms = started.elapsed().as_millis() as u64;
-    let tps = if total_ms > 0 {
-        total_tries as f64 / (total_ms as f64 / 1000.0)
-    } else {
-        0.0
-    };
+    let wall_s = total_ms as f64 / 1000.0;
+    let tps = if wall_s > 0.0 { total_tries as f64 / wall_s } else { 0.0 };
 
     println!();
-    println!("汇总：cracked={}  not_within_budget={}  unknown={}", counts[0], counts[1], counts[2]);
-    println!("尝试总数 {}，总耗时 {}ms，吞吐 {:.0} tries/s（单线程）", total_tries, total_ms, tps);
+    println!(
+        "汇总：cracked={}  not_within_budget={}  unknown={}",
+        counts[0], counts[1], counts[2]
+    );
+    println!(
+        "尝试总数 {}，总耗时 {}ms，吞吐 {:.0} tries/s（{} 线程）",
+        total_tries, total_ms, tps, jobs
+    );
     println!(
         "单目标耗时 p50={}ms  p90={}ms",
         pwaudit::metrics::percentile(&elapsed_ms_values, 0.5),
@@ -358,7 +448,6 @@ fn json_escape(s: &str) -> String {
 fn audit_target(
     target: &Target,
     rules: &Rules,
-    _auth: &str,
     budget_tries: u64,
     deadline: Option<Instant>,
 ) -> Outcome {
@@ -418,7 +507,7 @@ fn audit_target(
         true
     });
 
-    let outcome = if let Some(p) = found {
+    if let Some(p) = found {
         Outcome {
             verdict: Verdict::Cracked,
             found: Some(p),
@@ -436,8 +525,7 @@ fn audit_target(
             budget_hit: Some(budget_hit.unwrap_or("space")),
             reason: None,
         }
-    };
-    outcome
+    }
 }
 
 fn is_slow_kdf(s: &str) -> bool {
@@ -450,7 +538,8 @@ fn parse_args() -> Opt {
     if args.len() <= 1 {
         eprintln!(
             "用法：pwaudit --targets <jsonl|tsv> --dict <词表> --out <台账> --i-own-this \"<授权声明>\"\n\
-             \x20      [--preset dict|basic|full] [--mask '?l?l?d?d'] [--budget-tries N] [--time-limit-ms N] [--expect-sha256 <hex>]"
+             \x20      [--preset dict|basic|full] [--rules <规则文件>] [--mask '?l?l?d?d']\n\
+             \x20      [--budget-tries N] [--time-limit-ms N] [--max-ram-mb N] [--jobs N] [--expect-sha256 <hex>]"
         );
         exit(2);
     }
@@ -469,6 +558,7 @@ fn parse_args() -> Opt {
             "--targets" => opt.targets = Some(PathBuf::from(val())),
             "--out" => opt.out = Some(PathBuf::from(val())),
             "--dict" => opt.dict = Some(PathBuf::from(val())),
+            "--rules" => opt.rules = Some(PathBuf::from(val())),
             "--i-own-this" => opt.auth = Some(val()),
             "--expect-sha256" => opt.expect_sha = Some(val()),
             "--mask" => opt.mask = Some(val()),
@@ -486,14 +576,29 @@ fn parse_args() -> Opt {
                     exit(2);
                 })
             }
+            "--max-ram-mb" => {
+                let v = val();
+                let n: u64 = v.parse().unwrap_or_else(|_| {
+                    eprintln!("--max-ram-mb 需要非负整数");
+                    exit(2);
+                });
+                opt.max_ram_mb = if n == 0 { None } else { Some(n) };
+            }
             "--jobs" => {
                 let v = val();
-                opt.jobs = v.parse().unwrap_or(1);
+                opt.jobs = v.parse().unwrap_or_else(|_| {
+                    eprintln!("--jobs 需要正整数");
+                    exit(2);
+                });
+                if opt.jobs == 0 {
+                    eprintln!("--jobs 需要正整数");
+                    exit(2);
+                }
             }
             "--preset" => {
                 let v = val();
                 opt.preset = Preset::parse(&v).unwrap_or_else(|| {
-                    eprintln!("--preset 只接受 basic / full");
+                    eprintln!("--preset 只接受 dict / basic / full");
                     exit(2);
                 })
             }
