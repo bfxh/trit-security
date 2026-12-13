@@ -45,19 +45,21 @@
 
 ## 状态
 
-M0 口令审计：**实现完成（多线程 + 外部规则表 + 内存预算）**。19 个单元测试；J1–J6 全绿；1000 条合成语料 `full` 命中 1000/1000、单线程 2.77M tries/s、4 线程 9.98M tries/s（3.60×）、台账复核 0 失败。
+M0 口令审计：**实现完成（多线程 + 外部规则表 + 内存预算）**。M1 第一步（确定性重排 `--order class`）已落地。22 个单元测试，J1–J7 全绿。
 
-读数与负结果见 [`docs/results/M0-READINGS.md`](docs/results/M0-READINGS.md)。并行口径、规则文件格式、内存预算的取舍写在 [`ROADMAP.md`](ROADMAP.md)，不藏在文档缝里。
+1000 条合成语料 `full`：单线程 2.77M tries/s、4 线程 9.98M tries/s（3.60×）；`--order class` 把「命中前猜了几个」从 55.97M 压到 4.20M（**13.3×**），命中语义逐条不变，台账复核 0 失败。
+
+读数与负结果见 [`docs/results/M0-READINGS.md`](docs/results/M0-READINGS.md)。并行口径、规则文件格式、内存预算、重排口径的取舍写在 [`ROADMAP.md`](ROADMAP.md)，不藏在文档缝里。
 
 ## 快速上手
 
 ```powershell
 cargo build --release
 python -X utf8 scripts/pwaudit_corpus.py --n 1000 --out out/corpus1k.jsonl --plain out/plain1k.jsonl
-.\target\release\pwaudit.exe --targets out\corpus1k.jsonl --dict out\demo.dict --preset full --jobs 4 --budget-tries 5000000 --time-limit-ms 600000 --i-own-this "自建合成语料" --out out\audit.1k.jsonl
+.\target\release\pwaudit.exe --targets out\corpus1k.jsonl --dict out\demo.dict --preset full --order class --jobs 4 --budget-tries 5000000 --time-limit-ms 600000 --i-own-this "自建合成语料" --out out\audit.1k.jsonl
 python -X utf8 scripts/pwaudit_replay.py out\audit.1k.jsonl --plain out\plain1k.jsonl
 ```
 
-规则也可以外置：`--rules out\rules.full.conf`（行式 `variants` / `digit_max` / `years`，见 `src/rules.rs` 的 `RuleSpec::parse`）。
+规则也可以外置：`--rules out\rules.full.conf`（行式 `variants` / `digit_max` / `years`，见 `src/rules.rs` 的 `RuleSpec::parse`）。掩码默认空间上限 10⁹，超界拒绝，`--mask-max-space` 可显式放宽。
 
 `--i-own-this` 必填；清单里出现 URL / host 形态直接退出 3；台账只落命中候选的 `sha256` 与长度，不落明文。

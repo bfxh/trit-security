@@ -49,7 +49,9 @@ python -X utf8 scripts/pwaudit_compare.py out/audit.dict.jsonl out/audit.1k.json
 
 **J5 隐私**：台账里 grep `password|admin|C:|\\|/home` 命中 0；每行只有 `found_sha256` 与 `length`，没有明文、没有用户名、没有来源字段、没有盘符路径。
 
-**J6 护栏**：清单里放一条 `https://example.com/a` → 退出码 3；`--expect-sha256 deadbeef` 与清单实算不符 → 退出码 3；指纹相符 → 退出码 0；缺 `--i-own-this` → 退出码 2。
+**J6 护栏**：清单里放一条 `https://example.com/a` → 退出码 3；`--expect-sha256 deadbeef` 与清单实算不符 → 退出码 3；指纹相符 → 退出码 0；缺 `--i-own-this` → 退出码 2；掩码非法（`abc?`）或空间超 `--mask-max-space`（`?l`×8 = 208,827,064,576 > 10⁹）→ 退出码 2，不悄悄截断。
+
+**J7 排序不增删候选**：同规则集下 `--order word` 与 `--order class` 的候选集合完全相同（单测集合比对），台账命中语义逐条一致（`id / verdict / found_sha256 / length / via`），只有 `tries` 与 `elapsed_ms` 变。判红条件：任一候选缺失或多出。
 
 ## 4. 负结果对照
 
@@ -69,7 +71,24 @@ python -X utf8 scripts/pwaudit_compare.py out/audit.dict.jsonl out/audit.1k.json
 
 外部规则文件故意做成行式 `key = value` 而不是 TOML：不引第三方解析器（零依赖），未知键 / 未知变体 / 重复变体 / 越界年份一律报错退出 2，不静默取默认——已用 `bogus = 1` 验过。
 
-## 6. 限制（读数不能越过的线）
+## 6. M1 第一步：确定性重排（`--order class`）
+
+只重排、不生成新候选：`class` 把「规则类别」放外层——先所有词的纯字典变体，再按后缀数字从小到大铺开，最后年份（从新到旧）。候选集合与 `word` 完全相同，由单测 `class_order_same_candidates_same_count`（集合比对）和台账语义比对双重验证。
+
+| 顺序 | 条数 | 命中 | 尝试总数 | 平均命中成本 | 最坏单目标 | 墙钟（1 线程） |
+|---|---|---|---|---|---|---|
+| `word`（旧） | 1000 | 1000 | 55,968,483 | 55,968 | 114,383 | 20.18 s |
+| `class` | 1000 | 1000 | 4,200,929 | 4,201 | 25,273 | 1.87 s |
+
+`class` 把命中前的猜测数压到 **13.32×** 更低；4 线程 `class` 487 ms、8.63M tries/s。命中语义逐条一致（`id/verdict/found_sha256/length/via` 全同），变的只有 `tries` 与 `elapsed_ms`。
+
+三条口径说明：
+
+- 本语料里 168 条「年份型」口令没有落进 `rule:year`——`digit_max = 10000` 已把 19xx/20xx 当纯数字覆盖；年份块只对自定义小 `digit_max` 有意义。读数里没有 `rule:year` 不代表年份规则没用，只代表被数字规则抢先命中。
+- 提升幅度与语料强相关：词表只有 12 个词、后缀范围窄，`class` 等于把「短后缀 × 全词表」前置。真实清单词表更杂，收益会摊薄——**不能把这 13 倍读作真实场景**。
+- 排序只动顺序，不动预算：`--budget-tries` 仍是每个目标的猜测上限，`NotWithinBudget` 语义不变。
+
+## 7. 限制（读数不能越过的线）
 
 - **语料与词表同源**：100% 只证明「这套规则覆盖到了这个语料」，不是口令强度结论，也不代表真实人群分布。
 - **并行只到目标级**：候选级并行没做——那会让 `tries` 随调度漂移，破坏 J2；要做得先设计确定性分片。

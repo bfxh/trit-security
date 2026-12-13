@@ -246,14 +246,48 @@ impl Preset {
     }
 }
 
+/// 候选的枚举顺序。`Word` 按词逐个走完全部规则（旧口径）；`Class` 按规则类别铺开——
+/// 先所有词的纯字典变体，再按数字从小到大、年份从新到旧，最后掩码。
+///
+/// `Class` 就是 M1 排序的确定性基线：只重排、不生成新候选，候选集合与 `Word` 完全相同，
+/// 所以 `estimate()` 不变，变的只是「命中前猜了几个」。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Order {
+    Word,
+    Class,
+}
+
+impl Order {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "word" => Some(Order::Word),
+            "class" => Some(Order::Class),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Order::Word => "word",
+            Order::Class => "class",
+        }
+    }
+}
+
 pub struct Rules {
     pub words: Vec<String>,
     pub spec: RuleSpec,
     pub mask: Option<String>,
+    pub order: Order,
 }
 
 impl Rules {
-    pub fn load(path: &Path, spec: RuleSpec, mask: Option<String>) -> std::io::Result<Self> {
+    pub fn load(
+        path: &Path,
+        spec: RuleSpec,
+        mask: Option<String>,
+        order: Order,
+    ) -> std::io::Result<Self> {
         let text = fs::read_to_string(path)?;
         let mut seen = HashSet::new();
         let mut words = Vec::new();
@@ -266,10 +300,10 @@ impl Rules {
                 words.push(w.to_string());
             }
         }
-        Ok(Rules { words, spec, mask })
+        Ok(Rules { words, spec, mask, order })
     }
 
-    /// 候选总数上界（用于预算规划，不做分配）。
+    /// 候选总数上界（用于预算规划，不做分配）。与枚举顺序无关。
     pub fn estimate(&self) -> u64 {
         let mut total = (self.words.len() as u64).saturating_mul(self.spec.per_word());
         if let Some(m) = &self.mask {
@@ -280,6 +314,16 @@ impl Rules {
 
     /// 逐条产出候选；`f` 返回 false 即停止。返回实际尝试数。
     pub fn for_each<F>(&self, mut f: F) -> u64
+    where
+        F: FnMut(&str, &'static str) -> bool,
+    {
+        match self.order {
+            Order::Word => self.for_each_by_word(&mut f),
+            Order::Class => self.for_each_by_class(&mut f),
+        }
+    }
+
+    fn for_each_by_word<F>(&self, f: &mut F) -> u64
     where
         F: FnMut(&str, &'static str) -> bool,
     {
@@ -312,7 +356,50 @@ impl Rules {
         }
 
         if let Some(m) = &self.mask {
-            tries += mask_for_each(m, &mut f);
+            tries += mask_for_each(m, f);
+        }
+        tries
+    }
+
+    /// 按规则类别铺开：数字从小到大、年份从新到旧。候选集合与 `Word` 相同。
+    fn for_each_by_class<F>(&self, f: &mut F) -> u64
+    where
+        F: FnMut(&str, &'static str) -> bool,
+    {
+        let mut tries = 0u64;
+        for var in &self.spec.variants {
+            for w in &self.words {
+                tries += 1;
+                if !f(&var.render(w), var.name()) {
+                    return tries;
+                }
+            }
+        }
+
+        for n in 0..self.spec.digit_max {
+            for w in &self.words {
+                tries += 1;
+                let s = format!("{}{}", w, n);
+                if !f(&s, "rule:digits") {
+                    return tries;
+                }
+            }
+        }
+
+        if let Some((a, b)) = self.spec.years {
+            for y in (a..=b).rev() {
+                for w in &self.words {
+                    tries += 1;
+                    let s = format!("{}{}", w, y);
+                    if !f(&s, "rule:year") {
+                        return tries;
+                    }
+                }
+            }
+        }
+
+        if let Some(m) = &self.mask {
+            tries += mask_for_each(m, f);
         }
         tries
     }
@@ -427,7 +514,72 @@ mod tests {
             words: words.iter().map(|s| s.to_string()).collect(),
             spec: RuleSpec::preset(preset),
             mask: None,
+            order: Order::Word,
         }
+    }
+
+    #[test]
+    fn class_order_same_candidates_same_count() {
+        let spec = RuleSpec::parse("variants = dict, cap\ndigit_max = 2\nyears = 1900-1901\n").unwrap();
+        let mk = |order| Rules {
+            words: vec!["a".to_string(), "b".to_string()],
+            spec: spec.clone(),
+            mask: None,
+            order,
+        };
+        let mut word = Vec::new();
+        let mut class = Vec::new();
+        let nw = mk(Order::Word).for_each(|s, v| {
+            word.push((s.to_string(), v));
+            true
+        });
+        let nc = mk(Order::Class).for_each(|s, v| {
+            class.push((s.to_string(), v));
+            true
+        });
+        assert_eq!(nw, nc);
+        assert_eq!(nc, spec.per_word() * 2);
+        word.sort();
+        class.sort();
+        assert_eq!(word, class, "两种顺序的候选集合必须完全相同");
+    }
+
+    #[test]
+    fn class_order_spreads_by_rule_first() {
+        let r = Rules {
+            words: vec!["a".to_string(), "b".to_string()],
+            spec: RuleSpec::preset(Preset::Dict),
+            mask: None,
+            order: Order::Class,
+        };
+        let mut seen = Vec::new();
+        r.for_each(|s, v| {
+            seen.push((s.to_string(), v));
+            true
+        });
+        assert_eq!(seen[0], ("a".to_string(), "dict"));
+        assert_eq!(seen[1], ("b".to_string(), "dict"));
+        assert_eq!(seen[2], ("a".to_string(), "dict:lower"));
+        assert_eq!(seen[3], ("b".to_string(), "dict:lower"));
+    }
+
+    #[test]
+    fn class_order_years_newest_first() {
+        let spec = RuleSpec::parse("variants = dict\ndigit_max = 0\nyears = 1990-1992\n").unwrap();
+        let r = Rules {
+            words: vec!["w".to_string()],
+            spec,
+            mask: None,
+            order: Order::Class,
+        };
+        let mut seen = Vec::new();
+        r.for_each(|s, v| {
+            seen.push((s.to_string(), v));
+            true
+        });
+        assert_eq!(seen[1].0, "w1992");
+        assert_eq!(seen[2].0, "w1991");
+        assert_eq!(seen[3].0, "w1990");
     }
 
     #[test]
@@ -502,6 +654,7 @@ mod tests {
             words: vec!["ab".to_string()],
             spec: spec.clone(),
             mask: None,
+            order: Order::Word,
         };
         let mut seen = Vec::new();
         let n = r.for_each(|s, via| {

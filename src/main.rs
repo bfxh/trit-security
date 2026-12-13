@@ -14,7 +14,7 @@ use std::thread;
 use std::time::Instant;
 
 use pwaudit::metrics::Metrics;
-use pwaudit::rules::{Preset, RuleSpec, Rules};
+use pwaudit::rules::{mask_space, Order, Preset, RuleSpec, Rules};
 use pwaudit::target::{sha256, Algo};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -41,6 +41,8 @@ struct Opt {
     rules: Option<PathBuf>,
     preset: Preset,
     mask: Option<String>,
+    mask_max_space: u64,
+    order: Order,
     budget_tries: u64,
     time_limit_ms: u64,
     max_ram_mb: Option<u64>,
@@ -58,6 +60,8 @@ impl Default for Opt {
             rules: None,
             preset: Preset::Basic,
             mask: None,
+            mask_max_space: 1_000_000_000,
+            order: Order::Word,
             budget_tries: 1_000_000,
             time_limit_ms: 0,
             max_ram_mb: None,
@@ -152,6 +156,25 @@ fn main() {
         None => (RuleSpec::preset(opt.preset), None, opt.preset.name().to_string(), 0u64),
     };
 
+    // 掩码必须带显式空间上界：算不出来或超界一律拒绝，不悄悄截断。
+    if let Some(m) = &opt.mask {
+        match mask_space(m) {
+            None => {
+                eprintln!("掩码非法：{}（只认 ?l / ?u / ?d / ?s 与字面量）", m);
+                exit(2);
+            }
+            Some(space) => {
+                if space > opt.mask_max_space {
+                    eprintln!(
+                        "掩码空间 {} 超过 --mask-max-space {}（想跑就显式提高上限）",
+                        space, opt.mask_max_space
+                    );
+                    exit(2);
+                }
+            }
+        }
+    }
+
     // 内存预算：候选流式生成，峰值不随候选空间增长；这里管的是输入规模 + 线程缓冲。
     if let Some(cap_mb) = opt.max_ram_mb {
         let est = targets_bytes.len() as u64
@@ -181,7 +204,7 @@ fn main() {
     }
 
     let rules = Arc::new(
-        Rules::load(&dict_path, spec, opt.mask.clone()).unwrap_or_else(|e| {
+        Rules::load(&dict_path, spec, opt.mask.clone(), opt.order).unwrap_or_else(|e| {
             eprintln!("词表解析失败: {}", e);
             exit(2);
         }),
@@ -206,13 +229,15 @@ fn main() {
     };
     writeln!(
         out,
-        "{{\"schema\":\"pwaudit/1\",\"kind\":\"meta\",\"targets_sha256\":\"{}\",\"dict_sha256\":\"{}\",\"rules_sha256\":{},\"auth\":\"{}\",\"preset\":\"{}\",\"mask\":{},\"budget_tries\":{},\"budget_time_ms\":{},\"max_ram_mb\":{},\"jobs\":{}}}",
+        "{{\"schema\":\"pwaudit/1\",\"kind\":\"meta\",\"targets_sha256\":\"{}\",\"dict_sha256\":\"{}\",\"rules_sha256\":{},\"auth\":\"{}\",\"preset\":\"{}\",\"order\":\"{}\",\"mask\":{},\"mask_max_space\":{},\"budget_tries\":{},\"budget_time_ms\":{},\"max_ram_mb\":{},\"jobs\":{}}}",
         targets_sha,
         dict_sha,
         rules_sha_json,
         json_escape(&auth),
         preset_name,
+        opt.order.name(),
         mask_json,
+        opt.mask_max_space,
         opt.budget_tries,
         opt.time_limit_ms,
         ram_json,
@@ -538,7 +563,8 @@ fn parse_args() -> Opt {
     if args.len() <= 1 {
         eprintln!(
             "用法：pwaudit --targets <jsonl|tsv> --dict <词表> --out <台账> --i-own-this \"<授权声明>\"\n\
-             \x20      [--preset dict|basic|full] [--rules <规则文件>] [--mask '?l?l?d?d']\n\
+             \x20      [--preset dict|basic|full] [--rules <规则文件>] [--order word|class]\n\
+             \x20      [--mask '?l?l?d?d'] [--mask-max-space N]\n\
              \x20      [--budget-tries N] [--time-limit-ms N] [--max-ram-mb N] [--jobs N] [--expect-sha256 <hex>]"
         );
         exit(2);
@@ -562,6 +588,20 @@ fn parse_args() -> Opt {
             "--i-own-this" => opt.auth = Some(val()),
             "--expect-sha256" => opt.expect_sha = Some(val()),
             "--mask" => opt.mask = Some(val()),
+            "--mask-max-space" => {
+                let v = val();
+                opt.mask_max_space = v.parse().unwrap_or_else(|_| {
+                    eprintln!("--mask-max-space 需要非负整数");
+                    exit(2);
+                })
+            }
+            "--order" => {
+                let v = val();
+                opt.order = Order::parse(&v).unwrap_or_else(|| {
+                    eprintln!("--order 只接受 word / class");
+                    exit(2);
+                })
+            }
             "--budget-tries" => {
                 let v = val();
                 opt.budget_tries = v.parse().unwrap_or_else(|_| {
