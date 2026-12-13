@@ -1,0 +1,120 @@
+# 口令审计（PWAUDIT）M0：设计与判据（2026-12-14）
+
+> 一句话：不是「造一个破解器」，而是把「给定预算内能不能还原口令」做成**可复算的三值判定**——
+> `Cracked` / `NotWithinBudget` / `Unknown`，并把「没跑完」和「破不了」永远分开。
+
+## 0. 它接在哪条线上
+
+主仓 `bfxh/trit` 的安全线已有三块存量：
+
+- **网络面**：`docs/security/SECURITY-NET.md`（pcap → 双向流 → 三值弃权判决）、
+  `docs/security/WSP-SHIELD.md`，以及 `crates/trit-wspace/examples/` 下的
+  `ddos_shield` / `spam_redteam` / `dga_redteam` / `row_guard` / `adaptive_defense`。
+- **逆向面**：`crates/trit-re`（18,294 行 / 217 测试）+ `docs/security/SECURITY-RE.md`。
+- **端点与免疫面**：`trit-procscan`（2,624 行 / 33 测试）、`trit-fsguard`（309 行 / 12 测试）、
+  `trit-immune`（21,268 行 / 283 测试）。
+
+这三块回答的都是「这段流量 / 这个工件像不像攻击」。缺的一格是**口令面**：没有资产回答
+「这套口令策略在当前预算下有多容易被还原」。PWAUDIT 只补这一格，不碰已经立过边界的东西。
+
+## 1. 边界（先写不做）
+
+**不做**
+
+- **在线爆破 / 撞库 / 口令喷洒**：模块没有网络栈。输入里出现 URL、host、端口形态直接报错退出。
+- **从系统里取凭据**：不读 SAM / LSASS / 浏览器口令库 / NTFS，不做内存抓取。输入只能是使用者自己给出的哈希清单文件。
+- **针对第三方的清单**：输入必须带 `--i-own-this` 授权声明，声明文本与清单 `sha256` 一起进台账；无声明不跑、声明与清单对不上不跑。
+- **慢哈希**（bcrypt / scrypt / argon2）：M0 不实现，一律 `Unknown`（`unsupported_kdf`），不假装「破不了」。
+- **生成式猜测模型**（PassGAN 一类）：M0 不做，理由写在 §6。
+
+**做**
+
+离线、单机、可复算的口令强度审计：给定哈希清单 + 字典/规则/掩码 + 预算，回答「哪些口令在预算内可还原、哪些没跑完」。
+
+## 2. 三值判定
+
+| 值 | 含义 | 不许写成 |
+|---|---|---|
+| `Cracked` | 在预算内找到候选使 `H(候选) == 目标` | 「口令弱」（命中只说明这条规则覆盖到了，不说明强度分布） |
+| `NotWithinBudget` | 预算耗尽，搜索按计划走完 | 「强口令」「破不了」 |
+| `Unknown` | 算法/参数不支持、输入坏、字典截断、没给预算 | 静默跳过，或折成 False |
+
+纪律沿用主仓 `docs/security/SECURITY-RE.md` §3.1：`NotWithinBudget` 只承诺「本次预算内没找到」；
+`Unknown` 不许被下游折成 False。
+
+## 3. 模块划分（`crates/pwaudit/`）
+
+```
+crates/pwaudit/
+  src/main.rs      # CLI、预算、调度、台账写出
+  src/lib.rs       # 对外 API：audit(list, rules, budget) -> Verdict
+  src/target.rs    # 算法识别 + 零依赖哈希实现 + 自校验
+  src/rules.rs     # 候选生成（字典 / 变异 / 掩码），规则逐条自证
+  src/metrics.rs   # 吞吐 / 单条耗时 p50·p90 / 规则贡献度
+  rules.toml       # 规则表
+```
+
+各件职责：
+
+1. **target.rs**：识别 `md5 / sha1 / sha256 / sha512 / ntlm`（按长度 + 自校验）→ 零依赖实现 → 用 NIST 测试向量自校验；识别失败给 `Unknown(unknown_algo)`，不猜。
+2. **rules.rs**：候选生成，全部确定、可枚举、可算总数。
+   - 字典：本地词表按行读，UTF-8，去重保序；
+   - 变异：大小写三档、后缀数字 `0..9999`、年份 `1900..2099`、leet 替换（`a→@4 e→3 i→1 o→0 s→$5`）、反转与重复；
+   - 掩码：`?l/?u/?d/?s` 子集，**带显式空间上界**，超界拒绝而不是悄悄截断；
+   - 规则表落 `rules.toml`，一条规则一行判据 + 单测。
+3. **main.rs**：预算三件（`--budget-tries`、`--time-limit-ms`、`--max-ram-mb`）+ `--jobs` 分片；任一预算耗尽立即收敛为 `NotWithinBudget`，台账写清是哪个预算先耗光。
+4. **metrics.rs**：`tries/s`、单目标耗时 p50/p90、命中按规则归因（哪条规则贡献了多少命中）。
+5. **台账**：`audit.jsonl`，schema `pwaudit/1`，一行一目标：
+
+```json
+{"schema":"pwaudit/1","id":"u1","algo":"sha256","verdict":"cracked","found_sha256":"<sha256 of candidate>","length":8,"via":"rule:leet+digits","tries":123456,"elapsed_ms":42,"budget_hit":"tries"}
+```
+
+**不落明文口令**：只落命中候选的 `sha256` 与长度，要复核就自己重算。输入清单、授权声明、规则表各记一个 `sha256`，台账首行写齐。
+
+## 4. 判据（每条都能一条命令复算）
+
+| # | 判据 | 口径 | 判红条件 |
+|---|---|---|---|
+| J1 | 三值纪律 | 合成用例四类：不支持的 KDF、坏输入、字典被截断、预算为 0 | 任一出 `False` / 冒充 `Cracked` 即红 |
+| J2 | 可复算 | 同输入同参数重跑，`audit.jsonl` 除 `elapsed_ms` 外逐字节一致 | 任一字段漂移即红 |
+| J3 | 命中率 | 合成语料 1000 条：规则覆盖内 ≥ 60%、覆盖外 ≤ 5% | 覆盖内 < 60% 判红；覆盖外「命中」> 5% 须写清是哪条规则泄漏 |
+| J4 | 吞吐 | release、单线程 `tries/s`；给绝对值 **和** 同机对照（有 hashcat 就并排跑，没有就标「不可比」） | 只报「快」不给基线即红 |
+| J5 | 隐私 | 台账无明文、无用户名/来源字段、无盘符路径 | 出现任一即红 |
+| J6 | 护栏 | 输入含 URL/host、缺 `--i-own-this`、声明与清单 `sha256` 不符 | 任一放行即红 |
+
+负结果留档：M0 若「字典 + 规则」命中率不高于纯字典，就按负结果入册，不靠加规则凑数。
+
+## 5. 复算
+
+```bash
+# 1. 造合成语料（已知口令，只用于评测）
+python -X utf8 scripts/pwaudit_corpus.py --n 1000 --out out/pw_corpus.hashes.jsonl
+
+# 2. 跑审计（--i-own-this 必填）
+cargo run --release -p pwaudit -- \
+  --targets out/pw_corpus.hashes.jsonl --rules crates/pwaudit/rules.toml \
+  --budget-tries 50000000 --time-limit-ms 600000 --jobs 8 \
+  --i-own-this "自建合成语料，用于本仓评测" --out out/audit.jsonl
+
+# 3. 台账复核：逐条重算判定与 sha256
+python -X utf8 scripts/pwaudit_replay.py out/audit.jsonl --corpus out/pw_corpus.jsonl
+
+# 4. 负结果对照：纯字典 vs 字典+规则
+python -X utf8 scripts/pwaudit_compare.py out/audit.dict.jsonl out/audit.jsonl
+```
+
+## 6. 未证栏
+
+- **未在真实口令集上评测**（也不该有）：合成语料的分布不代表任何真实人群，命中率只能读作「这套规则在这个语料上」。
+- **未实现 GPU 核**：M0 只有 CPU；与外部工具的对比只在 CPU 上成立。
+- **不覆盖慢哈希**：bcrypt / scrypt / argon2 一律 `Unknown`，成本模型与并行策略都未做。
+- **生成式猜测模型（M1）只在设计里**：若做，只允许在公开/合成语料上训练与评测，只对确定性规则已生成的候选做**排序**，不生成新候选、不接真实清单；这条要写死在模块入口的参数校验里，不是写在文档里。
+- **规则集只到 M0 手写集合**：未做大规模搜索/调参，规则贡献度读数只作诊断，不作强度结论。
+
+## 7. 与主仓边界的对齐
+
+- 不做攻击反制、不做真人定位 —— 沿用主仓 `docs/security/WSP-SHIELD.md` 立过的边界。
+- 「未命中」不等于「不存在」 —— 沿用主仓 `docs/security/SECURITY-RE.md` §3.1 的三值语义。
+- 台账可复算、`sha256` 主键、逐条证据 —— 沿用 `trit-re` 的台账口径。
+- 不针对第三方、不联网、不取凭据 —— 本模块自己加的三条，写进 J6 判据，不靠自觉。
