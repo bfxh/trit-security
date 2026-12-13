@@ -49,8 +49,21 @@
   且跑 classic 语料时尝试数与 `full` 完全相同（4,200,929）——加规则没让简单目标变贵。
 - 单元测试 22 → 24（wide 预设计数、展开变体族计数）。
 
+### Added（M1 第二步：确定性先验排序 `--order rank`）
+
+- `--order word|class|rank`：`rank` 在 `class` 的单串变体之后，把尾巴按常见度分块重排——
+  1/2/3 位数字 → 年份（新到旧）→ 符号类（`rule:symbol` / `rule:sep`）→ 四位数字 → 补零四位 → 掩码。
+  仍然只换块的先后，候选多重集合与 `class` / `word` 完全相同。
+- 读数：`classic` 1000 条 `full` 4,200,929 → 2,389,457（**1.76×**，对比 `word` 共 23.4×）；
+  `wide` 1000 条 `preset wide` 439,038,961 → 166,204,313（**2.64×**）；p90 932 ms → 133 ms（2 线程）。
+  两份语料的命中结果（`id` / `verdict` / `found_sha256` / `length`）逐条一致，replay 1000/1000 通过。
+- `via` 归因会变：年份本来就被四位数字覆盖，`rank` 先到年份块，`classic` 168 条 / `wide` 74 条
+  由 `rule:digits` 改标 `rule:year`；恢复的口令本身没变。J7 相应拆成「候选集合 + 命中结果」主判据与「归因可解释差异」附注。
+- 单元测试 24 → 27（rank/class 集合比对、短尾巴优先、三组规格下的集合一致）。
+
 ### Changed
 
 - `ROADMAP.md`：M1 第一步勾选；下一步（按候选打分）写明前置——先把评测语料换成词表更杂的数据。
 - `docs/security/PWAUDIT-DESIGN.md`：判据加 J7（排序不增删候选）；未证栏写明 13.32× 只对合成语料成立。
 - `docs/results/M0-READINGS.md`：补第 6 节（`--order class` 读数与三条口径说明）。
+- M1 第二步落地后：`ROADMAP.md` 勾选 `rank`、`PWAUDIT-DESIGN.md` 补 `rank` 顺序与 J7 附注、`M0-READINGS.md` 补第 8 节。

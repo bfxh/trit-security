@@ -302,13 +302,15 @@ impl Preset {
 
 /// 候选的枚举顺序。`Word` 按词逐个走完全部规则（旧口径）；`Class` 按规则类别铺开——
 /// 先所有词的纯字典变体，再按数字从小到大、年份从新到旧，最后掩码。
+/// `Rank` 在 `Class` 上再按「尾巴常见度」重排：短数字 → 年份 → 符号类 → 四位数字 → 补零四位。
 ///
-/// `Class` 就是 M1 排序的确定性基线：只重排、不生成新候选，候选集合与 `Word` 完全相同，
+/// 三种顺序都只重排、不生成新候选，候选多重集合与 `Word` 完全相同，
 /// 所以 `estimate()` 不变，变的只是「命中前猜了几个」。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Order {
     Word,
     Class,
+    Rank,
 }
 
 impl Order {
@@ -316,6 +318,7 @@ impl Order {
         match s.trim().to_ascii_lowercase().as_str() {
             "word" => Some(Order::Word),
             "class" => Some(Order::Class),
+            "rank" => Some(Order::Rank),
             _ => None,
         }
     }
@@ -324,6 +327,7 @@ impl Order {
         match self {
             Order::Word => "word",
             Order::Class => "class",
+            Order::Rank => "rank",
         }
     }
 }
@@ -374,6 +378,7 @@ impl Rules {
         match self.order {
             Order::Word => self.for_each_by_word(&mut f),
             Order::Class => self.for_each_by_class(&mut f),
+            Order::Rank => self.for_each_by_rank(&mut f),
         }
     }
 
@@ -459,6 +464,88 @@ impl Rules {
         }
 
         for var in self.spec.variants.iter().filter(|v| v.is_expansion()) {
+            for w in &self.words {
+                if !emit_expansion(w, *var, f, &mut tries) {
+                    return tries;
+                }
+            }
+        }
+
+        if let Some(m) = &self.mask {
+            tries += mask_for_each(m, f);
+        }
+        tries
+    }
+
+    /// 按「尾巴常见度」重排：单串变体 → 1/2/3 位数字 → 年份 → 符号类 → 四位数字 → 补零四位 → 掩码。
+    ///
+    /// 与 `Class` 的唯一区别是块的先后：候选多重集合不变（同样的块各枚举一次，只是顺序不同），
+    /// 所以 J7 的集合比对仍然成立。`Rank` 是 M1 的第二个确定性基线，不含任何训练参数。
+    fn for_each_by_rank<F>(&self, f: &mut F) -> u64
+    where
+        F: FnMut(&str, &'static str) -> bool,
+    {
+        let mut tries = 0u64;
+
+        for var in self.spec.variants.iter().filter(|v| !v.is_expansion()) {
+            for w in &self.words {
+                tries += 1;
+                if !f(&var.render(w), var.name()) {
+                    return tries;
+                }
+            }
+        }
+
+        // 短数字尾巴：1 位 / 2 位 / 3 位，各占一块，块内跨词。
+        for (lo, hi) in [(0u32, 10u32), (10, 100), (100, 1_000)] {
+            for n in lo..hi.min(self.spec.digit_max) {
+                for w in &self.words {
+                    tries += 1;
+                    let s = format!("{}{}", w, n);
+                    if !f(&s, "rule:digits") {
+                        return tries;
+                    }
+                }
+            }
+        }
+
+        if let Some((a, b)) = self.spec.years {
+            for y in (a..=b).rev() {
+                for w in &self.words {
+                    tries += 1;
+                    let s = format!("{}{}", w, y);
+                    if !f(&s, "rule:year") {
+                        return tries;
+                    }
+                }
+            }
+        }
+
+        // 符号类尾巴（11 + 110 个候选）排在四位数字之前。
+        for var in self
+            .spec
+            .variants
+            .iter()
+            .filter(|v| matches!(v, Variant::Symbol | Variant::SepDigit))
+        {
+            for w in &self.words {
+                if !emit_expansion(w, *var, f, &mut tries) {
+                    return tries;
+                }
+            }
+        }
+
+        for n in 1_000..self.spec.digit_max {
+            for w in &self.words {
+                tries += 1;
+                let s = format!("{}{}", w, n);
+                if !f(&s, "rule:digits") {
+                    return tries;
+                }
+            }
+        }
+
+        for var in self.spec.variants.iter().filter(|v| matches!(v, Variant::Pad4)) {
             for w in &self.words {
                 if !emit_expansion(w, *var, f, &mut tries) {
                     return tries;
@@ -685,6 +772,79 @@ mod tests {
         assert_eq!(seen[1].0, "w1992");
         assert_eq!(seen[2].0, "w1991");
         assert_eq!(seen[3].0, "w1990");
+    }
+
+    #[test]
+    fn rank_order_same_candidates_same_count() {
+        let mut sets = Vec::new();
+        for order in [Order::Word, Order::Class, Order::Rank] {
+            let r = Rules {
+                words: vec!["a".to_string(), "b".to_string()],
+                spec: RuleSpec::preset(Preset::Wide),
+                mask: None,
+                order,
+            };
+            let mut seen = Vec::new();
+            let n = r.for_each(|s, v| {
+                seen.push((s.to_string(), v));
+                true
+            });
+            assert_eq!(n, RuleSpec::preset(Preset::Wide).per_word() * 2);
+            seen.sort();
+            sets.push(seen);
+        }
+        assert_eq!(sets[0], sets[1], "rank 与 word 的候选集合必须完全相同");
+        assert_eq!(sets[1], sets[2], "rank 与 class 的候选集合必须完全相同");
+    }
+
+    #[test]
+    fn rank_matches_class_across_specs() {
+        // 三个分块边界：没有数字尾巴 / 尾巴只到两位 / 满额四位 + 年份窗口。
+        let specs = vec![
+            RuleSpec::parse("variants = dict\ndigit_max = 0\nyears = 1990-1992\n").unwrap(),
+            RuleSpec::parse("variants = dict\ndigit_max = 100\nyears = 1990-1995\n").unwrap(),
+            RuleSpec::preset(Preset::Full),
+        ];
+        for (i, spec) in specs.into_iter().enumerate() {
+            let mut sets = Vec::new();
+            for order in [Order::Class, Order::Rank] {
+                let r = Rules {
+                    words: vec!["w".to_string()],
+                    spec: spec.clone(),
+                    mask: None,
+                    order,
+                };
+                let mut seen = Vec::new();
+                let n = r.for_each(|s, _| {
+                    seen.push(s.to_string());
+                    true
+                });
+                assert_eq!(n, spec.per_word());
+                seen.sort();
+                sets.push(seen);
+            }
+            assert_eq!(sets[0], sets[1], "第 {i} 组规格下 rank 与 class 的候选集合必须相同");
+        }
+    }
+
+    #[test]
+    fn rank_order_puts_short_tails_first() {
+        let r = Rules {
+            words: vec!["w".to_string()],
+            spec: RuleSpec::preset(Preset::Wide),
+            mask: None,
+            order: Order::Rank,
+        };
+        let mut seen = Vec::new();
+        r.for_each(|s, v| {
+            seen.push((s.to_string(), v));
+            true
+        });
+        let pos = |needle: &str| seen.iter().position(|(s, _)| s == needle).unwrap();
+        assert_eq!(seen[7].0, "w0", "七个单串变体之后立刻是 1 位数字");
+        assert!(pos("w1999") < pos("w1000"), "年份块在四位数字块之前");
+        assert!(pos("w!") < pos("w1000"), "符号尾巴在四位数字之前");
+        assert!(pos("w1000") < pos("w0001"), "四位数字在补零四位之前");
     }
 
     #[test]
