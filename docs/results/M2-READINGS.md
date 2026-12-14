@@ -93,7 +93,7 @@ python3 scripts/pwaudit_replay.py /tmp/m2/sec.1.jsonl --plain /tmp/m2/slow.plain
 ## 7. 边界
 
 - 标定是单进程、本机 release；容器限频、热降频、异构核都会让 `est_ms` 漂。同一份夹具在云主机（Linux）上比这台 Windows 慢 30–40%，`kdf_calib` 也随之变化，所以两根数字不能混用。
-- 只认 PHC 形式的 bcrypt / scrypt / argon2(v=19)；crypt 的 `$7$`、argon2 v=16、PBKDF2 族遇到即 `Unknown`。
+- 认的串：PHC 形式的 bcrypt / scrypt / argon2(v=19) + crypt(3) 的 `$7$`；argon2 v=16、PBKDF2 族遇到即 `Unknown`。
 - 慢哈希没有候选级并行；`--jobs` 只按目标分片。
 - 跨族不做强度比较：`2^cost`、`N·r·p`、`m·t` 是三个不同量纲的工作量。
 
@@ -107,3 +107,29 @@ argon2.low_level.hash_secret_raw(pw, b"somesalt", time_cost=2, memory_cost=4096,
                                  parallelism=1, hash_len=32, type=Type.ID)
 # 再按 PHC 串拼成 targets.tsv，明文写进 slow.plain.jsonl（只用于本机对账，不入库）
 ```
+
+## 9. `$7$`：crypt(3) 的 scrypt，盐不编码
+
+PHC 那套用 base64 解盐；`$7$` 不是。四条参考向量由本机 libcrypt 的 `crypt(3)` 生成、`hashlib.scrypt` 逐字节复核：
+
+| 串 | 口令 | 参数 |
+|---|---|---|
+| `$7$C6..../....SodiumChloride$6OIeehEnzbyu949sLkdyNyp6EorTTZ52ToM3ucR5RK7` | `password` | `ln=14, r=8, p=1` |
+| `$7$82....0....abcdefgh$3Mgds0Us/SiH31v7LG2/rZJEiYmoHsT7IkRybiLxWD6` | `password` | `ln=10, r=4, p=2` |
+| `$7$A6..../....saltsalt$QcoLVJSzJJA35.oEK3LhYDr1nyXCKZ98kSoDgX85oFC` | `password` | `ln=12, r=8, p=1` |
+| `$7$66..../....Q.2/abcd$JXQ.DONITVH4NtoH066pDYLCN2XqIYdB6Eso88ZNy.B` | `zebra-42` | `ln=8, r=8, p=1` |
+
+三处和 PHC 不一样，任一处按 PHC 猜都解不出东西：
+
+1. **字段切分**：参数与盐在同一字段（`$7$<11 字符参数><盐>$<标签>`），中间没有 `$`。
+2. **位序**：参数（1 字符 `logN` + 5 字符 `r` + 5 字符 `p`）与 32 字节标签都是 6 bit **小端**打包，字母表 `./0-9A-Za-z`。
+3. **盐不编码**：盐字段就是明文字节（`SodiumChloride` 就是这 14 个字符本身）。
+
+读数（本机 release、单线程、61 次尝试命中）：
+
+| 目标 | 参数 | 实测 ms/次 | `est_ms` | 估计/实测 |
+|---|---|---|---|---|
+| `$7$` ln=14,r=8,p=1 | 16 MiB | 18.69 | 17.76 | 0.95× |
+| `$7$` ln=10,r=4,p=2 | 4 MiB | 0.98 | 1.11 | 1.13× |
+
+复核：`scripts/pwaudit_replay.py` 认 `$7$`，用 `hashlib.scrypt` 重算后比标签；这两条实测 `复核 2 条，失败 0 条`，不再是 SKIP。

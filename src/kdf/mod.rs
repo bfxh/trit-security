@@ -6,10 +6,11 @@
 mod argon2;
 mod base64;
 mod bcrypt;
-mod calib;
 mod blake2b;
 mod blowfish;
 mod blowfish_tables;
+mod calib;
+mod crypt7;
 mod scrypt;
 
 #[cfg(test)]
@@ -194,7 +195,6 @@ impl Scheme {
     pub fn est_ms(&self, ns_per_unit: f64) -> f64 {
         self.cost_units() as f64 * ns_per_unit / 1e6
     }
-
 }
 
 fn is_slow_name(s: &str) -> bool {
@@ -202,7 +202,7 @@ fn is_slow_name(s: &str) -> bool {
     l.contains("bcrypt") || l.contains("scrypt") || l.contains("argon") || l.contains("pbkdf")
 }
 
-/// 解析模块化 crypt 串；只认本仓实测过的三种族。
+/// 解析模块化 crypt 串；只认本仓实测过的族（bcrypt / scrypt PHC / $7$ / argon2）。
 fn parse_phc(s: &str) -> Result<Scheme, &'static str> {
     if s.starts_with("$2a$") || s.starts_with("$2b$") || s.starts_with("$2y$") {
         let (cost, salt, tag) = bcrypt::parse(s).ok_or("bad_input")?;
@@ -210,6 +210,9 @@ fn parse_phc(s: &str) -> Result<Scheme, &'static str> {
     }
     if let Some(rest) = s.strip_prefix("$scrypt$") {
         return parse_scrypt(rest);
+    }
+    if let Some(rest) = s.strip_prefix("$7$") {
+        return crypt7::parse(rest);
     }
     for (prefix, variant) in [
         ("$argon2id$", Variant::Id),

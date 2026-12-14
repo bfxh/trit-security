@@ -60,6 +60,7 @@ crates/pwaudit/
   src/kdf/blake2b.rs         # BLAKE2b（argon2 的哈希核）
   src/kdf/argon2.rs          # Argon2 d / i / id 共用填充核
   src/kdf/base64.rs          # bcrypt 字母表与 PHC 字母表两套 base64
+  src/kdf/crypt7.rs          # crypt(3) 的 `$`（scrypt）：参数与标签小端打包，盐不编码
   src/kdf/tests.rs           # 三族慢哈希的参考向量（Python ground truth）
 ```
 
@@ -153,7 +154,7 @@ M0–M2 实测读数与逐条证据见 [`../results/M0-READINGS.md`](../results/
 
 - **未在真实口令集上评测**（也不该有）：合成语料的分布不代表任何真实人群，命中率只能读作「这套规则在这个语料上」。
 - **未实现 GPU 核**：M0 只有 CPU；与外部工具的对比只在 CPU 上成立。
-- **慢哈希的覆盖边界**：只做 bcrypt(`$2a/$2b/$2y`) / scrypt(`$scrypt$` PHC 形式) / argon2(d/i/id，v=19)；crypt 的 `$7$`、argon2 v=16、PBKDF2 族遇到就 `Unknown`，不猜参数。
+- **慢哈希的覆盖边界**：只做 bcrypt(`$2a/$2b/$2y`) / scrypt（两种写法：`$scrypt$` PHC 与 crypt(3) 的 `$7$`）/ argon2(d/i/id，v=19)；argon2 v=16、PBKDF2 族与其它 crypt(3) 变体遇到就 `Unknown`，不猜参数。
 - **慢哈希没有候选级并行**：一个目标一个线程，`--jobs` 的加速比只看清单条数。
 - **成本是粗粒度单位**：`2^cost` / `N·r·p` / `m·t` 只是同族可比的工作量，跨族不可比，所以只用同族标定系数换算 ETA，不做跨算法强度结论。
 - **ETA 是量出来的，不是推出来的**：`kdf_calib` 随时钟、内存带宽、编译器版本漂移，换机器必须重新标定。按 `m` 分档后本机六条目标估/实测在 0.88–1.03×，但大 `m` 一侧仍可能偏乐观约 10%（`docs/results/M2-READINGS.md` §2–§3）；`F` 与 `c` 的拆分由两次测量的差值决定，噪声大时会漂。

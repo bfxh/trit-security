@@ -49,7 +49,8 @@
 - [x] 台账新增 `kdf` / `family` / `est_ms`，meta 新增 `max_cost_ms` / `kdf_calib`；`scripts/pwaudit_replay.py --targets` 换一套实现重算 tag。
 - [x] 判据 J8（成本口径与闸门）/ J9（慢哈希可复算）/ J10（PHC 参数不猜）；读数见 [`docs/results/M2-READINGS.md`](docs/results/M2-READINGS.md)。
 - [x] argon2 的 ETA 标定改按 `m` 分档：每个 `m` 量 `t=1`/`t=2` 两点解「固定开销 + 单位成本」，六条目标估/实测收到 0.88–1.03×（`docs/results/M2-READINGS.md` §2–§3），`--max-cost-ms 5` 不再误拒 4 MiB argon2。
-- [ ] 下一步（未立项）：`$7$`（crypt scrypt）与 argon2 v=16 是否纳入能力面。
+- [x] `$7$`（crypt(3) 的 scrypt）纳入能力面：参数与标签 6 bit 小端、盐不编码，四条向量由 libcrypt 生成并用 `hashlib.scrypt` 复核；两条目标 61 次尝试命中，估/实测 0.95× / 1.13×（`docs/results/M2-READINGS.md` §9）。
+- [ ] 下一步（未立项）：argon2 v=16 是否纳入能力面。
 
 ## 回灌主仓
 

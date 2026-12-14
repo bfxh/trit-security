@@ -1,6 +1,13 @@
 # Changelog
 
 ## [Unreleased]
+### Added（crypt(3) 的 `$7$` 接进慢哈希）
+
+- 新增 `src/kdf/crypt7.rs`：解析 `$7$<11 字符参数><盐>$<43 字符标签>`。三处与 PHC 不同，都按本机 `crypt(3)` 实测反推、再用 `hashlib.scrypt` 逐字节复核：参数与盐在同一字段；参数（`logN`+`r`+`p`）与标签是 6 bit 小端打包；**盐是明文字节，不做 base64**。
+- `Scheme::parse` 多认一个前缀，归一成 `Scheme::Scrypt`；判定仍走 `Scheme::matches`，`cost_units` 仍是 `N·r·p`，`params_json` 形状不变。
+- `scripts/pwaudit_replay.py` 同步认 `$7$`（用 `hashlib.scrypt` 重算标签），不再退化成 SKIP。
+- 读数：两条目标各 61 次尝试命中，`elapsed_ms/tries` 实测 18.69 ms / 0.98 ms，`est_ms` 17.76 / 1.11 → 0.95× / 1.13×（`docs/results/M2-READINGS.md` §9）。
+- 边界收窄：`docs/security/PWAUDIT-DESIGN.md` 与 `M2-READINGS.md` 的未证栏把 `$7$` 从「不做」挪到「已接」，剩下 argon2 v=16 与 PBKDF2 族。
 ### Fixed（argon2 的 ETA 标定：按 `m` 分档解「固定开销 + 单位成本」）
 
 - 标定从 `src/kdf/mod.rs` 拆到 `src/kdf/calib.rs`。bcrypt / scrypt 仍是一个「ns/成本单位」，scrypt 的标定实例改成沿用目标自己的 `r`、`p`（`ln` 压到 12 以内）。
