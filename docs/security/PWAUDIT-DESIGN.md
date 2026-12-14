@@ -51,7 +51,8 @@ crates/pwaudit/
   src/target.rs    # 快哈希识别 + 零依赖哈希实现 + 自校验
   src/rules.rs     # 候选生成（字典 / 变异 / 掩码），规则逐条自证；预设 dict|basic|full|wide 写在代码里
   src/metrics.rs   # 吞吐 / 单条耗时 p50·p90 / 规则贡献度
-  src/kdf/mod.rs   # 慢哈希接入：Scheme / 成本单位 / 启动标定（Calib）
+  src/kdf/mod.rs   # 慢哈希接入：Scheme / PHC 解析 / 成本单位
+  src/kdf/calib.rs # 标定：每族 ns/单位；argon2 按 m 分档解「固定开销 + 单位成本」
   src/kdf/blowfish.rs        # Blowfish + Eksblowfish（bcrypt 的 key schedule）
   src/kdf/blowfish_tables.rs # π 十六进制展开切出的 P/S 表（脚本可重算对账）
   src/kdf/bcrypt.rs          # bcrypt 的口令编码与 PHC 解析
@@ -93,6 +94,10 @@ M0 实际落在本仓根目录的 `src/`（独立 crate，不占主仓 cargo wor
 ```
 
 **不落明文口令**：只落命中候选的 `sha256` 与长度，要复核就自己重算。输入清单、授权声明、规则表各记一个 `sha256`，台账首行写齐。
+
+**成本估计口径**：成本单位是 bcrypt `2^cost`、scrypt `N·r·p`、argon2 `m·t`。bcrypt / scrypt 每族量一次「ns/单位」（scrypt 的标定实例沿用目标自己的 `r`、`p`，`ln` 压到 12 以内）；argon2 的耗时不是 `m·t` 的纯线性——每次调用要先按 `m` 分配并清零内存，这块与 `t` 无关，所以对清单里出现的每个 `m` 量 `t=1`、`t=2` 两点，解 `T1=F+m·c`、`T2=F+2m·c` 得到固定开销 `F` 与单位成本 `c`，`est_ms = F + m·t·c`，最多 4 档、超出取最近档。
+
+全部写进台账 meta 的 `kdf_calib`（argon2 是按 `m` 升序的数组），任何人可据此复算 ETA。
 
 ## 4. 判据（每条都能一条命令复算）
 
@@ -151,7 +156,7 @@ M0–M2 实测读数与逐条证据见 [`../results/M0-READINGS.md`](../results/
 - **慢哈希的覆盖边界**：只做 bcrypt(`$2a/$2b/$2y`) / scrypt(`$scrypt$` PHC 形式) / argon2(d/i/id，v=19)；crypt 的 `$7$`、argon2 v=16、PBKDF2 族遇到就 `Unknown`，不猜参数。
 - **慢哈希没有候选级并行**：一个目标一个线程，`--jobs` 的加速比只看清单条数。
 - **成本是粗粒度单位**：`2^cost` / `N·r·p` / `m·t` 只是同族可比的工作量，跨族不可比，所以只用同族标定系数换算 ETA，不做跨算法强度结论。
-- **argon2 的 ETA 偏保守 3–5×**：标定用最小实例，固定开销占比高；方向安全（不会把 ETA 说小），代价是大 argon2 目标会被闸门提前拒。
+- **ETA 是量出来的，不是推出来的**：`kdf_calib` 随时钟、内存带宽、编译器版本漂移，换机器必须重新标定。按 `m` 分档后本机六条目标估/实测在 0.88–1.03×，但大 `m` 一侧仍可能偏乐观约 10%（`docs/results/M2-READINGS.md` §2–§3）；`F` 与 `c` 的拆分由两次测量的差值决定，噪声大时会漂。
 - **模型排序的边界**：只允许在公开/合成语料上训练与评测，只对确定性规则已生成的候选做**排序**，不生成新候选、不接真实清单。已落地的 `score` 是**块权重 + 词频**的线性排序（`--score` / `--freq`），不是逐候选特征模型；`rank` 则不含任何参数。
 - **重排收益只在合成语料上量过**：13.32×（`class`）/ 23.4×（`rank`，对比 `word`）/ 3.92×（`score`，对比 `class`，多 seed 中位）都来自「12–184 个词 + 窄后缀」的构造，真实词表分布下会摊薄；`score` 的权重还是用同一生成器训练出来的，属于同分布留出，不是跨分布泛化。没有真实语料可量，也不该去找。
 - **`wide` 语料仍是合成的**：184 个通用词、12 种风格、`--skew` 只是粗频率模型；它能让「规则缺口」暴露得更准，但不构成分布拟合。

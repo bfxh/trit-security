@@ -1,6 +1,14 @@
 # Changelog
 
 ## [Unreleased]
+### Fixed（argon2 的 ETA 标定：按 `m` 分档解「固定开销 + 单位成本」）
+
+- 标定从 `src/kdf/mod.rs` 拆到 `src/kdf/calib.rs`。bcrypt / scrypt 仍是一个「ns/成本单位」，scrypt 的标定实例改成沿用目标自己的 `r`、`p`（`ln` 压到 12 以内）。
+- argon2 不再用 `m=8` 的最小实例外推：对清单里每个 `m` 量 `t=1`、`t=2`，解 `T1=F+m·c`、`T2=F+2m·c`，`est_ms = F + m·t·c`；最多 4 档，超出取最近档，`T2 ≤ T1` 时退化成无固定开销。
+- 台账 meta 的 `kdf_calib.argon2` 变成按 `m` 升序的数组（`{m,fixed_ms,ns}`）。
+- 读数（`docs/results/M2-READINGS.md` §2–§5）：六条目标估/实测 0.88–1.03×（旧口径 argon2 高估 4.70× / 3.41×）；`--max-cost-ms 5` 从 2 命中变成 3 命中，不再误拒 4 MiB 的 argon2。
+- 新增 `src/kdf/calib.rs` 的 5 条单测（档位精确命中、离网格取最近档、固定开销不按单位重复计、空表退化、meta JSON 形状）。
+
 
 ### Added（M2 慢哈希：bcrypt / scrypt / argon2 接进审计闭环）
 
