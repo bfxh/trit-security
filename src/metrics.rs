@@ -21,11 +21,7 @@ impl Metrics {
 
     /// 规则贡献度：命中数降序。
     pub fn top_rules(&self, limit: usize) -> Vec<(&'static str, u64)> {
-        let mut v: Vec<(&'static str, u64)> = self
-            .by_rule
-            .iter()
-            .map(|(k, n)| (*k, *n))
-            .collect();
+        let mut v: Vec<(&'static str, u64)> = self.by_rule.iter().map(|(k, n)| (*k, *n)).collect();
         v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
         v.truncate(limit);
         v

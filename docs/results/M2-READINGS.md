@@ -181,4 +181,4 @@ PHC 那套用 base64 解盐；`$7$` 不是。四条参考向量由本机 libcryp
 - `feature` v1 **更差**（median 42.5k）：逐候选加性打分给年份尾巴 +40 分，于是「所有词 × 所有年份」的 9600 条候选被整体抬到最前，把块序里「同一尾巴下先把 48 个词轮一遍」的交错打散了。带数字尾巴的目标因此整体后移。
 - 多 seed 极差：`class` 15.5、`feature` 30、`word` 3148。前两者对词表行序几乎不敏感（尾巴优先），`word` 敏感——它的顺序就是词表顺序本身。
 
-复现：`python3 scripts/pwaudit_eval.py --n 64 --seeds 5 --orders word,class,rank,feature --outdir /tmp/ev-wide`（本机 8 秒跑完）。
+复现：`python3 scripts/pwaudit_order_eval.py --n 64 --seeds 5 --orders word,class,rank,feature --outdir /tmp/ev-wide`（本机 8 秒跑完）。

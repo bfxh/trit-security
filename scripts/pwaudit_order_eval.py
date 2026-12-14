@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""wide 语料 × 多 seed 的顺序评测：只比「命中前猜了几个」，不碰判定。
+"""顺序评测（固定小语料）：只比「命中前猜了几个」，不碰判定。
+
+与 `pwaudit_seeds.py` 的分工：那个走 wide 语料（每目标几百万候选，`--order feature`
+的 200 万上限直接拒），适合评 `class` / `rank` / `score` 这类块序；这个用 48 词小词表，
+候选空间刚好装得下候选级排序，用来做 `feature` 的对照。两者都只读台账里的 `tries`。
 
 语料是合成的，但口令与词表同源：每个目标的口令由词表里的某个词加后缀得到，
 所以口令一定落在候选空间里，`tries` 只反映顺序好坏。seed 只改词表的行序，
 目标集合固定——这样差异不来自「换了批目标」，而来自「同一个目标被排到了第几位」。
 
 用法：
-  python3 scripts/pwaudit_eval.py --n 64 --seeds 5 --outdir /tmp/eval
-  python3 scripts/pwaudit_eval.py --n 8 --seeds 1 --orders word,rank   # 冒烟
+  python3 scripts/pwaudit_order_eval.py --n 64 --seeds 5 --outdir /tmp/eval
+  python3 scripts/pwaudit_order_eval.py --n 8 --seeds 1 --orders word,rank   # 冒烟
 """
 
 import argparse

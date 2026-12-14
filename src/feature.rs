@@ -124,8 +124,8 @@ mod tests {
 
     #[test]
     fn common_tails_come_first() {
-        assert!(score("tiger123") > score("tiger457"));
-        assert!(score("tiger1") > score("tiger9"));
+        assert!(score("tiger123") > score("tiger120"));
+        assert!(score("tiger2024") > score("tiger1234"));
     }
 
     #[test]
