@@ -206,7 +206,12 @@ fn main() {
             let sha = pwaudit::target::hex(&sha256(&bytes));
             (spec, Some(sha), "custom".to_string(), bytes.len() as u64)
         }
-        None => (RuleSpec::preset(opt.preset), None, opt.preset.name().to_string(), 0u64),
+        None => (
+            RuleSpec::preset(opt.preset),
+            None,
+            opt.preset.name().to_string(),
+            0u64,
+        ),
     };
 
     // 掩码必须带显式空间上界：算不出来或超界一律拒绝，不悄悄截断。
@@ -279,6 +284,17 @@ fn main() {
     );
 
     // 打分排序的模型：权重 + 词频，只影响顺序、不增删候选。
+    // 候选级打分要先把整份候选收进内存排序：给一个明确的宽度上限，超了直接拒，
+    // 不静默退回别的顺序（退回会让台账里的 order 与真实顺序不符）。
+    if opt.order == Order::Feature && rules.estimate() > FEATURE_ORDER_MAX {
+        eprintln!(
+            "--order feature 的候选上界是 {}，当前 {}；把 --mask 去掉或调小 digit_max  / years 再来",
+            FEATURE_ORDER_MAX,
+            rules.estimate()
+        );
+        std::process::exit(2);
+    }
+
     let (score_model, score_sha, freq_sha) = if opt.order == Order::Score {
         let sp = match &opt.score {
             Some(p) => p.clone(),
@@ -309,7 +325,10 @@ fn main() {
                     eprintln!("词频文件不是 UTF-8：{}", p.display());
                     exit(2);
                 });
-                (ScoreModel::parse_freq(&t), Some(pwaudit::target::hex(&sha256(&b))))
+                (
+                    ScoreModel::parse_freq(&t),
+                    Some(pwaudit::target::hex(&sha256(&b))),
+                )
             }
             None => (Default::default(), None),
         };
@@ -484,7 +503,11 @@ fn main() {
 
         println!(
             "{}  {}  tries={}  elapsed={}ms",
-            if outcome.verdict == Verdict::Cracked { "HIT " } else { "MISS" },
+            if outcome.verdict == Verdict::Cracked {
+                "HIT "
+            } else {
+                "MISS"
+            },
             parsed.id,
             outcome.tries,
             elapsed_ms
@@ -493,7 +516,11 @@ fn main() {
 
     let total_ms = started.elapsed().as_millis() as u64;
     let wall_s = total_ms as f64 / 1000.0;
-    let tps = if wall_s > 0.0 { total_tries as f64 / wall_s } else { 0.0 };
+    let tps = if wall_s > 0.0 {
+        total_tries as f64 / wall_s
+    } else {
+        0.0
+    };
 
     println!();
     println!(
@@ -581,6 +608,9 @@ fn json_field(line: &str, key: &str) -> Option<String> {
     }
     None
 }
+
+/// `--order feature` 的候选上限：200 万条候选约 120 MB，再大就不是「排序」该做的事了。
+const FEATURE_ORDER_MAX: u64 = 2_000_000;
 
 fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -692,7 +722,7 @@ fn parse_args() -> Opt {
     if args.len() <= 1 {
         eprintln!(
             "用法：pwaudit --targets <jsonl|tsv> --dict <词表> --out <台账> --i-own-this \"<授权声明>\"\n\
-             \x20      [--preset dict|basic|full|wide] [--rules <规则文件>] [--order word|class|rank|score] [--score <权重>] [--freq <词频>]\n\
+             \x20      [--preset dict|basic|full|wide] [--rules <规则文件>] [--order word|class|rank|score|feature] [--score <权重>] [--freq <词频>]\n\
              \x20      [--mask '?l?l?d?d'] [--mask-max-space N]\n\
              \x20      [--budget-tries N] [--time-limit-ms N] [--max-ram-mb N] [--max-cost-ms N] [--jobs N] [--expect-sha256 <hex>]"
         );
@@ -727,7 +757,7 @@ fn parse_args() -> Opt {
             "--order" => {
                 let v = val();
                 opt.order = Order::parse(&v).unwrap_or_else(|| {
-                    eprintln!("--order 只接受 word / class / rank / score");
+                    eprintln!("--order 只接受 word / class / rank / score / feature");
                     exit(2);
                 })
             }
@@ -788,4 +818,3 @@ fn parse_args() -> Opt {
     }
     opt
 }
-

@@ -170,9 +170,7 @@ impl RuleSpec {
             Some((a, b)) => (b - a + 1) as u64,
             None => 0,
         };
-        self.variants.iter().map(|v| v.width()).sum::<u64>()
-            + self.digit_max as u64
-            + year_n
+        self.variants.iter().map(|v| v.width()).sum::<u64>() + self.digit_max as u64 + year_n
     }
 
     /// 外部规则文件解析：行式 `key = value`，`#` 起注释，空行忽略。
@@ -215,8 +213,8 @@ impl RuleSpec {
                         if p.is_empty() {
                             return Err(format!("第 {} 行：变体列表里有空项", no + 1));
                         }
-                        let var =
-                            Variant::parse(p).ok_or_else(|| format!("第 {} 行：未知变体 {}", no + 1, p))?;
+                        let var = Variant::parse(p)
+                            .ok_or_else(|| format!("第 {} 行：未知变体 {}", no + 1, p))?;
                         if !dup.insert(var.name()) {
                             return Err(format!("第 {} 行：变体 {} 重复", no + 1, p));
                         }
@@ -313,6 +311,8 @@ pub enum Order {
     Rank,
     /// 参数化排序：块的先后与词内顺序都由 `ScoreModel` 决定（`--score <权重文件>`）。
     Score,
+    /// 候选级特征打分：逐候选算分（年份尾巴、常见数字、大小写形态、重复串…）后重排。
+    Feature,
 }
 
 impl Order {
@@ -322,6 +322,7 @@ impl Order {
             "class" => Some(Order::Class),
             "rank" => Some(Order::Rank),
             "score" => Some(Order::Score),
+            "feature" => Some(Order::Feature),
             _ => None,
         }
     }
@@ -332,6 +333,7 @@ impl Order {
             Order::Class => "class",
             Order::Rank => "rank",
             Order::Score => "score",
+            Order::Feature => "feature",
         }
     }
 }
@@ -362,7 +364,12 @@ impl Rules {
                 words.push(w.to_string());
             }
         }
-        Ok(Rules { words, spec, mask, order })
+        Ok(Rules {
+            words,
+            spec,
+            mask,
+            order,
+        })
     }
 
     /// 候选总数上界（用于预算规划，不做分配）。与枚举顺序无关。
@@ -385,7 +392,33 @@ impl Rules {
             Order::Rank => self.for_each_by_rank(&mut f),
             // 没带模型时退回固定块序；带模型走 for_each_scored。
             Order::Score => self.for_each_by_rank(&mut f),
+            Order::Feature => self.for_each_by_feature(&mut f),
         }
+    }
+
+    /// 逐候选打分再重排：先按 `rank` 铺一遍（保证候选集合、去重口径与其它顺序一致），
+    /// 把每个候选连同分数收下来，按「分数降序、枚举位次升序」排好后逐条试。
+    /// 只重排、不增删——候选多重集合与 `word` / `class` / `rank` 完全相同。
+    fn for_each_by_feature<F>(&self, f: &mut F) -> u64
+    where
+        F: FnMut(&str, &'static str) -> bool,
+    {
+        let mut cands: Vec<(i64, u32, &'static str, String)> = Vec::new();
+        let mut idx = 0u32;
+        self.for_each_by_rank(&mut |s: &str, r: &'static str| {
+            cands.push((crate::feature::score(s), idx, r, s.to_string()));
+            idx += 1;
+            true
+        });
+        cands.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let mut tries = 0u64;
+        for (_, _, r, s) in cands {
+            tries += 1;
+            if !f(&s, r) {
+                return tries;
+            }
+        }
+        tries
     }
 
     fn for_each_by_word<F>(&self, f: &mut F) -> u64
@@ -551,7 +584,12 @@ impl Rules {
             }
         }
 
-        for var in self.spec.variants.iter().filter(|v| matches!(v, Variant::Pad4)) {
+        for var in self
+            .spec
+            .variants
+            .iter()
+            .filter(|v| matches!(v, Variant::Pad4))
+        {
             for w in &self.words {
                 if !emit_expansion(w, *var, f, &mut tries) {
                     return tries;
@@ -665,8 +703,8 @@ impl Rules {
 
 /// 打分排序支持的块键。缺省的键按 0 处理（同权重退回 `rank` 的块序）。
 pub const SCORE_KEYS: [&str; 16] = [
-    "v:dict", "v:lower", "v:upper", "v:cap", "v:rev", "v:dup", "v:leet", "d1", "d2", "d3",
-    "year", "symbol", "sep", "d4", "pad4", "mask",
+    "v:dict", "v:lower", "v:upper", "v:cap", "v:rev", "v:dup", "v:leet", "d1", "d2", "d3", "year",
+    "symbol", "sep", "d4", "pad4", "mask",
 ];
 
 #[derive(Clone, Copy)]
@@ -967,7 +1005,8 @@ mod tests {
 
     #[test]
     fn class_order_same_candidates_same_count() {
-        let spec = RuleSpec::parse("variants = dict, cap\ndigit_max = 2\nyears = 1900-1901\n").unwrap();
+        let spec =
+            RuleSpec::parse("variants = dict, cap\ndigit_max = 2\nyears = 1900-1901\n").unwrap();
         let mk = |order| Rules {
             words: vec!["a".to_string(), "b".to_string()],
             spec: spec.clone(),
@@ -1078,7 +1117,10 @@ mod tests {
                 seen.sort();
                 sets.push(seen);
             }
-            assert_eq!(sets[0], sets[1], "第 {i} 组规格下 rank 与 class 的候选集合必须相同");
+            assert_eq!(
+                sets[0], sets[1],
+                "第 {i} 组规格下 rank 与 class 的候选集合必须相同"
+            );
         }
     }
 
@@ -1100,6 +1142,56 @@ mod tests {
         assert!(pos("w1999") < pos("w1000"), "年份块在四位数字块之前");
         assert!(pos("w!") < pos("w1000"), "符号尾巴在四位数字之前");
         assert!(pos("w1000") < pos("w0001"), "四位数字在补零四位之前");
+    }
+
+    #[test]
+    fn feature_order_only_reorders() {
+        // J7：候选级打分只改顺序，候选集合与 class 必须逐条相同。
+        let mut sets = Vec::new();
+        for order in [Order::Class, Order::Feature] {
+            let r = Rules {
+                words: vec!["tiger".to_string(), "maple".to_string()],
+                spec: RuleSpec::preset(Preset::Basic),
+                mask: None,
+                order,
+            };
+            let mut seen = Vec::new();
+            r.for_each(|s, _| {
+                seen.push(s.to_string());
+                true
+            });
+            seen.sort();
+            sets.push(seen);
+        }
+        assert_eq!(sets[0], sets[1], "feature 的候选集合必须与 class 相同");
+    }
+
+    #[test]
+    fn feature_order_puts_likely_candidates_first() {
+        let r = Rules {
+            words: vec![
+                "tiger".to_string(),
+                "maple".to_string(),
+                "coral".to_string(),
+            ],
+            spec: RuleSpec::preset(Preset::Full),
+            mask: None,
+            order: Order::Feature,
+        };
+        let mut seen = Vec::new();
+        r.for_each(|s, _| {
+            seen.push(s.to_string());
+            true
+        });
+        let pos = |n: &str| seen.iter().position(|s| s == n).unwrap();
+        assert!(
+            pos("tiger123") < pos("tiger457"),
+            "常见尾巴要排在随机数字前"
+        );
+        assert!(
+            pos("tiger1987") < pos("tiger7341"),
+            "年份尾巴要排在随机四位前"
+        );
     }
 
     #[test]
@@ -1174,7 +1266,8 @@ mod tests {
 
     #[test]
     fn expansion_variants_emit_expected_families() {
-        let spec = RuleSpec::parse("variants = symbol, sep, pad4\ndigit_max = 0\nyears = off\n").unwrap();
+        let spec =
+            RuleSpec::parse("variants = symbol, sep, pad4\ndigit_max = 0\nyears = off\n").unwrap();
         let r = Rules {
             words: vec!["ab".to_string()],
             spec: spec.clone(),

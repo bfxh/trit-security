@@ -51,7 +51,9 @@
 - [x] argon2 的 ETA 标定改按 `m` 分档：每个 `m` 量 `t=1`/`t=2` 两点解「固定开销 + 单位成本」，六条目标估/实测收到 0.88–1.03×（`docs/results/M2-READINGS.md` §2–§3），`--max-cost-ms 5` 不再误拒 4 MiB argon2。
 - [x] `$7$`（crypt(3) 的 scrypt）纳入能力面：参数与标签 6 bit 小端、盐不编码，四条向量由 libcrypt 生成并用 `hashlib.scrypt` 复核；两条目标 61 次尝试命中，估/实测 0.95× / 1.13×（`docs/results/M2-READINGS.md` §9）。
 - [x] argon2 v=16（1.0）纳入能力面：与 1.3 只差 H_0 的版本字与「后续 pass 覆盖还是 XOR」，四条向量取自 `argon2-cffi` 的 `version=16`，`$argon2id$v=16$..` 与 `v=19` 并存，台账只在非 1.3 时多写 `"v":16`（`docs/results/M2-READINGS.md` §10）。
-- [ ] 下一步（未立项）：**候选级**特征打分（wide 语料 + 多 seed 评测，见 M1 第四步）。
+- [x] 顺序评测底座：`scripts/pwaudit_eval.py` 造 64 目标合成语料（口令与词表同源，必在候选空间），seed 只打乱词表行序，按 `--order` 比 `tries` 的 median/p75/p90；`word` 29.3k / `class`=`rank` 17.1k（`docs/results/M2-READINGS.md` §11）。
+- [x] 候选级特征打分 v1（`--order feature`，`src/feature.rs`）：年份尾巴、常见数字尾巴、大小写形态、重复串等逐候选加分。**实测比 `class` 差**（median 42.5k vs 17.1k）——加性打分把「所有带年份的候选」抬成一个 9600 条的块，破坏了块序里「尾巴优先、词其次」的交错。结论：v1 只作为可复现的对照，不作默认；v2 必须保持交错。
+- [ ] 下一步（未立项）：打分 v2——尾巴序为主、词序为辅，评测语料的后缀分布要按公开口令统计来定，不能拿自己造的均匀分布调参。
 
 ## 回灌主仓
 

@@ -1,6 +1,12 @@
 # Changelog
 
 ## [Unreleased]
+### Added（顺序评测底座 + 候选级特征打分 v1）
+
+- 新增 `scripts/pwaudit_eval.py`：造「口令与词表同源」的合成语料（64 目标），seed 只打乱词表行序，按 `--order` 比 `tries` 的 median/p75/p90，输出逐 seed 稳定性。多 seed 极差证明 `class` 的顺序对词表行序几乎不敏感（15.5），`word` 则完全由词表顺序决定（3148）。
+- 新增 `src/feature.rs` 与 `--order feature`：年份尾巴、常见数字尾巴、长短、大小写形态、重复串、leet 痕迹逐候选加分；先按 `rank` 铺一遍再排序，候选集合与 `class` 逐条相同（有测试守住 J7）。候选宽度上限 200 万，超了直接拒，不静默退回别的顺序。
+- 读数（`docs/results/M2-READINGS.md` §11）：`word` 29.3k、`class`=`rank` 17.1k、`feature` 42.5k。**v1 反而更差**：加性打分把所有带年份的候选抬成一个 9600 条的块，破坏了块序的交错。v1 只留作对照，不作默认；v2 的前提是「尾巴序为主、词序为辅」且语料后缀分布按公开统计来定。
+
 ### Added（argon2 v=16 接进慢哈希）
 
 - 新增 `src/kdf/argon2_phc.rs`：`$argon2*$v=16|v=19$...` 解析，`version(tag)` 只认 `v=16`(0x10) / `v=19`(0x13)，省略 `v=` 按 1.3，其它版本号一律 `unsupported_version`——不按 1.3 猜。
