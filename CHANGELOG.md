@@ -1,6 +1,14 @@
 # Changelog
 
 ## [Unreleased]
+### Added（argon2 v=16 接进慢哈希）
+
+- 新增 `src/kdf/argon2_phc.rs`：`$argon2*$v=16|v=19$...` 解析，`version(tag)` 只认 `v=16`(0x10) / `v=19`(0x13)，省略 `v=` 按 1.3，其它版本号一律 `unsupported_version`——不按 1.3 猜。
+- `argon2::hash` / `fill_memory` 多带 `ver`：H_0 写 `ver.to_le_bytes()`，填充条件改成 `pass == 0 || ver != VERSION` 才覆盖。1.0 每一 pass 都覆盖写，1.3 只在 pass 0 覆盖、后续 XOR 旧值；`finalize` 与 `index_alpha` 两版共用。
+- `Scheme::Argon2` 带 `version` 字段；`params_json` 只在非 1.3 时多吐 `"v":16`，1.3 的台账形状不变，旧台账可直接比对。
+- 参考向量 4 条取 `argon2-cffi` 的 `hash_secret_raw(version=16)`（id/i/d、含一条 `t=3,p=2` 专挡「后续 pass 也算对」的退化）。
+- 读数：`m=4096,t=2,p=1` 下 v16 实测 4.25 ms/次、`est_ms` 4.13（0.97×），v19 4.15 / 4.13（1.00×）；`pwaudit_replay.py` 无需改动即认 v=16，`复核 2 条，失败 0 条`。
+
 ### Added（crypt(3) 的 `$7$` 接进慢哈希）
 
 - 新增 `src/kdf/crypt7.rs`：解析 `$7$<11 字符参数><盐>$<43 字符标签>`。三处与 PHC 不同，都按本机 `crypt(3)` 实测反推、再用 `hashlib.scrypt` 逐字节复核：参数与盐在同一字段；参数（`logN`+`r`+`p`）与标签是 6 bit 小端打包；**盐是明文字节，不做 base64**。

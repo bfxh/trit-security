@@ -94,7 +94,10 @@ fn argon2_vectors() {
             p: 1,
             variant,
         };
-        assert_eq!(hex(&argon2::hash(b"password", b"somesalt", &prm, 32)), want);
+        assert_eq!(
+            hex(&argon2::hash(b"password", b"somesalt", &prm, 32, 0x13)),
+            want
+        );
     }
 }
 
@@ -170,5 +173,8 @@ fn calibrate_is_positive() {
     .expect("bcrypt PHC");
     // 标定系数必须为正，否则 ETA 恒为 0ms，闸门等于不存在。
     let calib = Calib::for_schemes(std::iter::once(&s));
-    assert!(calib.ns_per_unit(&s) > 0.0 && calib.est_ms(&s) > 0.0, "bcrypt 系数应大于 0");
+    assert!(
+        calib.ns_per_unit(&s) > 0.0 && calib.est_ms(&s) > 0.0,
+        "bcrypt 系数应大于 0"
+    );
 }

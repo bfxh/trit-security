@@ -93,7 +93,7 @@ python3 scripts/pwaudit_replay.py /tmp/m2/sec.1.jsonl --plain /tmp/m2/slow.plain
 ## 7. 边界
 
 - 标定是单进程、本机 release；容器限频、热降频、异构核都会让 `est_ms` 漂。同一份夹具在云主机（Linux）上比这台 Windows 慢 30–40%，`kdf_calib` 也随之变化，所以两根数字不能混用。
-- 认的串：PHC 形式的 bcrypt / scrypt / argon2(v=19) + crypt(3) 的 `$7$`；argon2 v=16、PBKDF2 族遇到即 `Unknown`。
+- 认的串：PHC 形式的 bcrypt / scrypt / argon2（`v=16` 与 `v=19`，省略 `v=` 按 1.3）+ crypt(3) 的 `$7$`；PBKDF2 族与其它 crypt(3) 变体遇到即 `Unknown`。
 - 慢哈希没有候选级并行；`--jobs` 只按目标分片。
 - 跨族不做强度比较：`2^cost`、`N·r·p`、`m·t` 是三个不同量纲的工作量。
 
@@ -133,3 +133,32 @@ PHC 那套用 base64 解盐；`$7$` 不是。四条参考向量由本机 libcryp
 | `$7$` ln=10,r=4,p=2 | 4 MiB | 0.98 | 1.11 | 1.13× |
 
 复核：`scripts/pwaudit_replay.py` 认 `$7$`，用 `hashlib.scrypt` 重算后比标签；这两条实测 `复核 2 条，失败 0 条`，不再是 SKIP。
+
+## 10. argon2 v=16（1.0）：只差两处
+
+1.0 与 1.3 的差别，翻了 `phc-winner-argon2` 的 `src/ref.c` / `src/core.c` 逐条对：
+
+1. **H_0 里的版本字**：1.0 写 `0x10`，1.3 写 `0x13`；
+2. **内存填充语义**：`fill_segment` 在 `version == 0x10` 时**每个 pass 都覆盖写**（`with_xor = 0`），1.3 只在 `pass > 0` 时 XOR 旧值。
+
+`finalize`（跨 lane 最后一块 XOR）与 `index_alpha` 与版本无关，两版共用——所以不用重写核，只改 H_0 的版本字与 XOR 条件。
+
+四条向量由 `argon2-cffi` 的 `hash_secret_raw(..., version=16)` 生成，`hash` 逐条对上：
+
+| variant | t | m | p | 标签 |
+|---|---|---|---|---|
+| id | 2 | 64 | 1 | `e270c282aaa2fcc62f3d4ad4abc65f554ac5b68e37897616eebcb271ab54ce82` |
+| id | 3 | 256 | 2 | `318358eb20cdc1769b29e6bbaa7c8f00146585a07588e308164c7b477a377f9a` |
+| i | 2 | 64 | 1 | `061db5fde247f18043ca28f6af334c14127194d8d9397800f139951faa8c667a` |
+| d | 2 | 64 | 1 | `80b10fd42c620bac682749ec9096317a7aa709a8a02af830a13f8d94c4c09dc2` |
+
+`t=3,p=2` 那条是专门用来挡「后续 pass 也 XOR」的退化的：按 1.3 算同一组参数会得到另一份标签。
+
+读数（本机 release、单线程、`m=4096,t=2,p=1`、61 次尝试命中）：
+
+| 串 | 实测 ms/次 | `est_ms` | 估计/实测 |
+|---|---|---|---|
+| `$argon2id$v=16$m=4096,t=2,p=1$..` | 4.25 | 4.13 | 0.97× |
+| `$argon2id$v=19$m=4096,t=2,p=1$..` | 4.15 | 4.13 | 1.00× |
+
+台账：1.0 的 `kdf` 多一个 `"v":16`，1.3 形状不变。复核：`pwaudit_replay.py` 的 argon2 分支走 `argon2-cffi` 的 `PasswordHasher().verify`，本来就认 `v=16`，无需改动，`复核 2 条，失败 0 条`。

@@ -56,6 +56,7 @@ fn twin(s: &Scheme, t: u32) -> Option<Scheme> {
         Scheme::Argon2 {
             variant,
             m_kib,
+            version,
             salt,
             ..
         } => Some(Scheme::Argon2 {
@@ -63,6 +64,7 @@ fn twin(s: &Scheme, t: u32) -> Option<Scheme> {
             m_kib: *m_kib,
             t,
             p: 1,
+            version: *version,
             salt: salt.clone(),
             tag: Vec::new(),
         }),
@@ -209,6 +211,7 @@ mod tests {
             m_kib,
             t: 2,
             p: 1,
+            version: 0x13,
             salt: b"somesalt".to_vec(),
             tag: vec![0u8; 32],
         }

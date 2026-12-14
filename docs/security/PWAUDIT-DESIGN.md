@@ -58,7 +58,8 @@ crates/pwaudit/
   src/kdf/bcrypt.rs          # bcrypt 的口令编码与 PHC 解析
   src/kdf/scrypt.rs          # scrypt（PBKDF2-HMAC-SHA256 → ROMix → PBKDF2）
   src/kdf/blake2b.rs         # BLAKE2b（argon2 的哈希核）
-  src/kdf/argon2.rs          # Argon2 d / i / id 共用填充核
+  src/kdf/argon2.rs          # Argon2 d / i / id 共用填充核（版本只改 H_0 版本字与后续 pass 的覆盖/XOR）
+  src/kdf/argon2_phc.rs      # `$argon2*$[v=16|v=19]$m=..$salt$tag` 解析
   src/kdf/base64.rs          # bcrypt 字母表与 PHC 字母表两套 base64
   src/kdf/crypt7.rs          # crypt(3) 的 `$`（scrypt）：参数与标签小端打包，盐不编码
   src/kdf/tests.rs           # 三族慢哈希的参考向量（Python ground truth）
@@ -80,7 +81,7 @@ M0 实际落在本仓根目录的 `src/`（独立 crate，不占主仓 cargo wor
      不引第三方 TOML 解析器以保持零依赖；未知键 / 未知变体 / 重复变体 / 越界区间一律报错。
      展开型变体（`symbol` / `sep` / `pad4`）各自带固定 `width()`，候选总数仍可先算后跑。
 2.1 **kdf/**（M2）：慢哈希走 PHC 串，参数全部从清单读，不从命令行猜。
-   - 认 `$2a$ / $2b$ / $2y$`（bcrypt）、`$scrypt$ln=..,r=..,p=..$salt$tag`、`$argon2id|i|d$v=19$m=..,t=..,p=..$salt$tag`；
+   - 认 `$2a$ / $2b$ / $2y$`（bcrypt）、`$scrypt$ln=..,r=..,p=..$salt$tag`、`$argon2id|i|d$v=16|v=19$m=..,t=..,p=..$salt$tag`；
    - 口径分开：`matches()` 只比字节（唯一判定入口）；`cost_units()` 与 `mem_bytes()` 只喂 ETA、闸门与内存预算，**不参与判定**；
    - 参数缺失/越界/族与串不符一律 `Unknown`，理由分别是 `unsupported_kdf` / `bad_input` / `algo_hash_mismatch` / `unsupported_param` / `unsupported_version`；
    - 单候选成本闸门 `--max-cost-ms`（0=不设）：超过就记 `Unknown(cost_over_cap)` 且 `tries=0`，不跑到一半再停。
@@ -154,7 +155,7 @@ M0–M2 实测读数与逐条证据见 [`../results/M0-READINGS.md`](../results/
 
 - **未在真实口令集上评测**（也不该有）：合成语料的分布不代表任何真实人群，命中率只能读作「这套规则在这个语料上」。
 - **未实现 GPU 核**：M0 只有 CPU；与外部工具的对比只在 CPU 上成立。
-- **慢哈希的覆盖边界**：只做 bcrypt(`$2a/$2b/$2y`) / scrypt（两种写法：`$scrypt$` PHC 与 crypt(3) 的 `$7$`）/ argon2(d/i/id，v=19)；argon2 v=16、PBKDF2 族与其它 crypt(3) 变体遇到就 `Unknown`，不猜参数。
+- **慢哈希的覆盖边界**：只做 bcrypt(`$2a/$2b/$2y`) / scrypt（两种写法：`$scrypt$` PHC 与 crypt(3) 的 `$7$`）/ argon2(d/i/id，v=16 与 v=19)；PBKDF2 族与其它 crypt(3) 变体遇到就 `Unknown`，不猜参数。
 - **慢哈希没有候选级并行**：一个目标一个线程，`--jobs` 的加速比只看清单条数。
 - **成本是粗粒度单位**：`2^cost` / `N·r·p` / `m·t` 只是同族可比的工作量，跨族不可比，所以只用同族标定系数换算 ETA，不做跨算法强度结论。
 - **ETA 是量出来的，不是推出来的**：`kdf_calib` 随时钟、内存带宽、编译器版本漂移，换机器必须重新标定。按 `m` 分档后本机六条目标估/实测在 0.88–1.03×，但大 `m` 一侧仍可能偏乐观约 10%（`docs/results/M2-READINGS.md` §2–§3）；`F` 与 `c` 的拆分由两次测量的差值决定，噪声大时会漂。
