@@ -399,10 +399,8 @@ impl Rules {
     /// 逐候选打分再重排：先按 `rank` 铺一遍（保证候选集合、去重口径与其它顺序一致），
     /// 把每个候选连同分数收下来，按「分数降序、枚举位次升序」排好后逐条试。
     /// 只重排、不增删——候选多重集合与 `word` / `class` / `rank` 完全相同。
-    fn for_each_by_feature<F>(&self, f: &mut F) -> u64
-    where
-        F: FnMut(&str, &'static str) -> bool,
-    {
+    /// 候选级排序的全量序列。只取决于词表与规则、与目标无关，整轮审计算一次即可。
+    pub fn feature_order(&self) -> Vec<(String, &'static str)> {
         let mut cands: Vec<(i64, u32, &'static str, String)> = Vec::new();
         let mut idx = 0u32;
         self.for_each_by_rank(&mut |s: &str, r: &'static str| {
@@ -411,8 +409,15 @@ impl Rules {
             true
         });
         cands.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        cands.into_iter().map(|(_, _, r, s)| (s, r)).collect()
+    }
+
+    fn for_each_by_feature<F>(&self, f: &mut F) -> u64
+    where
+        F: FnMut(&str, &'static str) -> bool,
+    {
         let mut tries = 0u64;
-        for (_, _, r, s) in cands {
+        for (s, r) in self.feature_order() {
             tries += 1;
             if !f(&s, r) {
                 return tries;

@@ -182,3 +182,21 @@ PHC 那套用 base64 解盐；`$7$` 不是。四条参考向量由本机 libcryp
 - 多 seed 极差：`class` 15.5、`feature` 30、`word` 3148。前两者对词表行序几乎不敏感（尾巴优先），`word` 敏感——它的顺序就是词表顺序本身。
 
 复现：`python3 scripts/pwaudit_order_eval.py --n 64 --seeds 5 --orders word,class,rank,feature --outdir /tmp/ev-wide`（本机 8 秒跑完）。
+
+## 12. 候选级排序 v2：序列只算一次
+
+v1 把「收齐全部候选 → 打分 → 排序」放在每次遍历里，于是每个目标都要重算一遍，并行时每个线程各持一份。v2 把它提到循环外：`Rules::feature_order()` 算一次，`main` 用 `Arc` 分给所有目标，`audit_target` 只在这条序列上 `take_while`。宽度闸门也收进 `order()`（唯一入口），上限 200 万 → 800 万。
+
+`--budget-tries 0`（只铺序列、不试候选），wide 预设 184 词 × 374 万候选：
+
+| 顺序 | 目标数 | jobs | 墙钟 | 峰值 RSS |
+|---|---|---|---|---|
+| `rank` | 1 | 1 | 7ms | 17MB |
+| `rank` | 30 | 1 | 8ms | 17MB |
+| `feature` | 1 | 1 | 1998ms | 416MB |
+| `feature` | 30 | 1 | 1995ms | 416MB |
+| `feature` | 30 | 1 / 2 / 8 | 2006 / 1960 / 2012ms | 416MB |
+
+开销与目标数、线程数都无关：排序在开跑前做一次。v1 的对照是推算值：30 目标各排一次约 60s，8 线程时峰值约 3.3GB。
+
+语义未变：`scripts/pwaudit_seeds.py --seeds 1 --n 30 --orders class,rank,feature --jobs 2` 的 tries 与 v1 逐位相同（`class` 19 270 520 / `rank` 8 616 000 / `feature` 35 901 210），「J7 命中结果比对」仍一致。

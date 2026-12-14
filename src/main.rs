@@ -284,16 +284,21 @@ fn main() {
     );
 
     // 打分排序的模型：权重 + 词频，只影响顺序、不增删候选。
-    // 候选级打分要先把整份候选收进内存排序：给一个明确的宽度上限，超了直接拒，
+    // 候选级排序的全量序列只算一次（与目标无关）：上限按「一份完整序列」定，超了直接拒，
     // 不静默退回别的顺序（退回会让台账里的 order 与真实顺序不符）。
     if opt.order == Order::Feature && rules.estimate() > FEATURE_ORDER_MAX {
         eprintln!(
-            "--order feature 的候选上界是 {}，当前 {}；把 --mask 去掉或调小 digit_max  / years 再来",
+            "--order feature 的候选上界是 {}，当前 {}；把 --mask 去掉或调小 digit_max / years 再来",
             FEATURE_ORDER_MAX,
             rules.estimate()
         );
         std::process::exit(2);
     }
+    let feature_order = if opt.order == Order::Feature {
+        Some(Arc::new(rules.feature_order()))
+    } else {
+        None
+    };
 
     let (score_model, score_sha, freq_sha) = if opt.order == Order::Score {
         let sp = match &opt.score {
@@ -408,6 +413,7 @@ fn main() {
         let next = Arc::clone(&next);
         let collected = Arc::clone(&collected);
         let score_model = Arc::clone(&score_model);
+        let feature_order = feature_order.clone();
         let budget_tries = opt.budget_tries;
         let cost_cap_ms = opt.max_cost_ms;
         handles.push(thread::spawn(move || loop {
@@ -421,6 +427,7 @@ fn main() {
                 &items[i],
                 &rules,
                 model_ref,
+                feature_order.as_ref().map(|v| v.as_slice()),
                 budget_tries,
                 deadline,
                 cost_cap_ms,
@@ -609,8 +616,8 @@ fn json_field(line: &str, key: &str) -> Option<String> {
     None
 }
 
-/// `--order feature` 的候选上限：200 万条候选约 120 MB，再大就不是「排序」该做的事了。
-const FEATURE_ORDER_MAX: u64 = 2_000_000;
+/// `--order feature` 的候选上限：序列整轮只算一次，800 万条约 500 MB，再大就不是「排序」该做的事了。
+const FEATURE_ORDER_MAX: u64 = 8_000_000;
 
 fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -632,6 +639,7 @@ fn audit_target(
     target: &Target,
     rules: &Rules,
     model: Option<&ScoreModel>,
+    feature: Option<&[(String, &'static str)]>,
     budget_tries: u64,
     deadline: Option<Instant>,
     cost_cap_ms: u64,
@@ -687,11 +695,19 @@ fn audit_target(
         }
         true
     };
-    match model {
-        Some(m) => {
+    match (model, feature) {
+        (Some(m), _) => {
             rules.for_each_scored(&mut visit, m);
         }
-        None => {
+        // 预计算的候选级顺序：整轮只算一次，所有目标共用同一条序列
+        (None, Some(seq)) => {
+            for (cand, kind) in seq {
+                if !visit(cand, kind) {
+                    break;
+                }
+            }
+        }
+        (None, None) => {
             rules.for_each(&mut visit);
         }
     }

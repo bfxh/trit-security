@@ -53,7 +53,8 @@
 - [x] argon2 v=16（1.0）纳入能力面：与 1.3 只差 H_0 的版本字与「后续 pass 覆盖还是 XOR」，四条向量取自 `argon2-cffi` 的 `version=16`，`$argon2id$v=16$..` 与 `v=19` 并存，台账只在非 1.3 时多写 `"v":16`（`docs/results/M2-READINGS.md` §10）。
 - [x] 顺序评测底座：`scripts/pwaudit_order_eval.py` 造 64 目标合成语料（口令与词表同源，必在候选空间），seed 只打乱词表行序，按 `--order` 比 `tries` 的 median/p75/p90；`word` 29.3k / `class`=`rank` 17.1k（`docs/results/M2-READINGS.md` §11）。
 - [x] 候选级特征打分 v1（`--order feature`，`src/feature.rs`）：年份尾巴、常见数字尾巴、大小写形态、重复串等逐候选加分。**实测比 `class` 差**（median 42.5k vs 17.1k）——加性打分把「所有带年份的候选」抬成一个 9600 条的块，破坏了块序里「尾巴优先、词其次」的交错。结论：v1 只作为可复现的对照，不作默认；v2 必须保持交错。
-- [ ] 下一步（未立项）：打分 v2——尾巴序为主、词序为辅，评测语料的后缀分布要按公开口令统计来定，不能拿自己造的均匀分布调参。
+- [x] 候选级排序 v2：全量序列整轮只算一次、所有目标共用（`rules::feature_order` + `Arc`），闸门收进 `order()`、上限抬到 800 万。wide 预设实测 2.0s / 416MB，1 目标与 30 目标、jobs 1/2/8 都相同；tries 与 v1 逐位一致（`docs/results/M2-READINGS.md` §12）。
+- [ ] 下一步（未立项）：打分 v3——尾巴序为主、词序为辅，评测语料的后缀分布要按公开口令统计来定，不能拿自己造的均匀分布调参。
 
 ## 回灌主仓
 
