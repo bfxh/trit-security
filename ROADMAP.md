@@ -40,6 +40,16 @@
 - [ ] 下一步（未立项）：**候选级**特征打分（不只按块和词频，而是按长度、字符类别、年份区间等逐候选特征排序）。
       评测要用 wide + 多 seed，单 seed 的差异不能当结论。
 
+## M2 慢哈希（bcrypt / scrypt / argon2）
+
+- [x] `src/kdf/`：零依赖 bcrypt（Blowfish/Eksblowfish）、scrypt（PBKDF2+ROMix）、argon2 d/i/id（BLAKE2b 核）。
+      清单一行从「算法 + 十六进制」扩成「方案」，PHC 串（`$2a$/$2b$/$2y$`、`$scrypt$ln=..`、`$argon2id$v=19$m=..`）由 `Scheme::parse` 解析，解析失败的错误串直接当台账 `reason`。
+- [x] 判定与成本分家：`matches()` 只比字节；`cost_units()`（`2^cost` / `N·r·p` / `m·t`）+ 每族启动标定 → `est_ms`，只喂 ETA、`--max-cost-ms` 闸门与内存预算。
+- [x] `--max-cost-ms N`（0=不设）：超限记 `Unknown(cost_over_cap)`、`tries=0`；`--max-ram-mb` 峰值估算加上每线程 KDF 峰值。
+- [x] 台账新增 `kdf` / `family` / `est_ms`，meta 新增 `max_cost_ms` / `kdf_calib`；`scripts/pwaudit_replay.py --targets` 换一套实现重算 tag。
+- [x] 判据 J8（成本口径与闸门）/ J9（慢哈希可复算）/ J10（PHC 参数不猜）；读数见 [`docs/results/M2-READINGS.md`](docs/results/M2-READINGS.md)。
+- [ ] 下一步（未立项）：argon2 标定改中档实例（现在偏保守 3–5×，闸门会多拒）；`$7$`（crypt scrypt）与 argon2 v=16 是否纳入能力面。
+
 ## 回灌主仓
 
 M0 定稿后，按 `bfxh/trit` 的门禁回灌：`module_budget` 登记、`doc_pointers` 索引、

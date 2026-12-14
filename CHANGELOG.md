@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added（M2 慢哈希：bcrypt / scrypt / argon2 接进审计闭环）
+
+- `src/kdf/`：零依赖 bcrypt、scrypt、argon2 d/i/id；PHC 串解析，参数只从清单读，族与串不符 / 参数越界一律 `Unknown`。
+- 判定与成本分家：`matches()` 是唯一判定入口；`cost_units()` + 每族启动标定 → `est_ms`，只喂 ETA、`--max-cost-ms` 与内存预算。
+- 新开关 `--max-cost-ms`；台账新增 `kdf` / `family` / `est_ms`，meta 新增 `max_cost_ms` / `kdf_calib`。
+- `scripts/pwaudit_pi_tables.py`：用 Machin 公式整数定点重算 π，与 `blowfish_tables.rs` 的 1042 个常量逐字对账（带 `--self-test`）。
+- `scripts/pwaudit_replay.py --targets`：慢哈希用另一套实现（pycryptodome / hashlib / argon2-cffi）重算 tag，缺库记 SKIP。
+- 判据 J8–J10；读数见 `docs/results/M2-READINGS.md`（bcrypt 5→10 实测 31.8×、scrypt ln 10→14 16.7×、argon2 估计偏保守 3–5×）。
+
 ### Added（仓库建立——三值安全线的文档与增量模块）
 
 - 建仓 `bfxh/trit-security`：三值安全线的文档与增量模块落地处，存量资产仍留在 `bfxh/trit`。

@@ -15,7 +15,11 @@ use std::time::Instant;
 
 use pwaudit::metrics::Metrics;
 use pwaudit::rules::{mask_space, Order, Preset, RuleSpec, Rules, ScoreModel};
-use pwaudit::target::{sha256, Algo};
+use pwaudit::target::sha256;
+
+mod kdf;
+
+use crate::kdf::{Calib, Scheme};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Verdict {
@@ -48,6 +52,7 @@ struct Opt {
     budget_tries: u64,
     time_limit_ms: u64,
     max_ram_mb: Option<u64>,
+    max_cost_ms: u64,
     jobs: usize,
     auth: Option<String>,
     expect_sha: Option<String>,
@@ -69,6 +74,7 @@ impl Default for Opt {
             budget_tries: 1_000_000,
             time_limit_ms: 0,
             max_ram_mb: None,
+            max_cost_ms: 0,
             jobs: 1,
             auth: None,
             expect_sha: None,
@@ -79,7 +85,10 @@ impl Default for Opt {
 struct Target {
     id: String,
     algo_raw: String,
-    hash: String,
+    /// 解析好的方案：判定只走它，不再回头读 algo/hash 原始串。Err 就是台账里的 reason。
+    scheme: Result<Scheme, &'static str>,
+    /// 单候选估计耗时（毫秒），只用于 ETA 与闸门，不参与判定。
+    est_ms: f64,
 }
 
 struct Outcome {
@@ -139,6 +148,46 @@ fn main() {
         exit(3);
     }
 
+    // 先按文件顺序解析全部目标；并行阶段只处理，不决定顺序。
+    // 分两步：先把 (id, algo, scheme) 解出来，才有得标定；标定完再算每个目标的估计耗时。
+    let raw: Vec<(String, String, Result<Scheme, &'static str>)> = {
+        let reader = BufReader::new(targets_bytes.as_slice());
+        let mut v = Vec::new();
+        for line in reader.lines() {
+            let line = match line {
+                Ok(l) => l,
+                Err(_) => continue,
+            };
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            v.push(parse_target(t));
+        }
+        v
+    };
+    let calib = Calib::for_schemes(raw.iter().filter_map(|(_, _, s)| s.as_ref().ok()));
+    let items: Vec<Target> = raw
+        .into_iter()
+        .map(|(id, algo_raw, scheme)| {
+            let est_ms = scheme.as_ref().map(|s| calib.est_ms(s)).unwrap_or(0.0);
+            Target {
+                id,
+                algo_raw,
+                scheme,
+                est_ms,
+            }
+        })
+        .collect();
+    // 慢哈希自己也要占内存（argon2 的 m 就是兆级），必须算进峰值，
+    // 否则 m=1 GiB 的目标会在 --max-ram-mb 下静默通过、然后被 OOM 杀掉。
+    let max_kdf_bytes = items
+        .iter()
+        .filter_map(|t| t.scheme.as_ref().ok())
+        .map(|s| s.mem_bytes())
+        .max()
+        .unwrap_or(0);
+
     // 规则来源：外部文件优先，否则用预设。
     let (spec, rules_sha, preset_name, rules_bytes) = match &opt.rules {
         Some(p) => {
@@ -179,21 +228,36 @@ fn main() {
         }
     }
 
-    // 内存预算：候选流式生成，峰值不随候选空间增长；这里管的是输入规模 + 线程缓冲。
+    // 内存预算：候选流式生成，峰值不随候选空间增长；这里管的是输入规模 + 线程缓冲 + 每线程 KDF 峰值。
     if let Some(cap_mb) = opt.max_ram_mb {
         let est = targets_bytes.len() as u64
             + dict_bytes.len() as u64
             + rules_bytes
-            + (jobs as u64) * (1 << 20);
+            + (jobs as u64) * (1 << 20)
+            + (jobs as u64) * max_kdf_bytes;
         if est > cap_mb.saturating_mul(1 << 20) {
             eprintln!(
-                "内存预算不足：预估峰值 {:.1} MiB > --max-ram-mb {} MiB（清单 {:.1} MiB / 词表 {:.1} MiB / 每线程 1 MiB）",
+                "内存预算不足：预估峰值 {:.1} MiB > --max-ram-mb {} MiB（清单 {:.1} MiB / 词表 {:.1} MiB / 每线程 1 MiB / KDF {:.1} MiB×{} 线程）",
                 est as f64 / (1024.0 * 1024.0),
                 cap_mb,
                 targets_bytes.len() as f64 / (1024.0 * 1024.0),
-                dict_bytes.len() as f64 / (1024.0 * 1024.0)
+                dict_bytes.len() as f64 / (1024.0 * 1024.0),
+                max_kdf_bytes as f64 / (1024.0 * 1024.0),
+                jobs
             );
             exit(3);
+        }
+    }
+
+    // 单候选成本闸门：超过就别跑，明确记 unknown/cost_over_cap，而不是跑到一半超时。
+    if opt.max_cost_ms > 0 {
+        for t in items.iter().filter(|t| t.scheme.is_ok()) {
+            if t.est_ms > opt.max_cost_ms as f64 {
+                eprintln!(
+                    "目标 {} 单候选估计 {:.1} ms 超过 --max-cost-ms {}（{}）",
+                    t.id, t.est_ms, opt.max_cost_ms, t.algo_raw
+                );
+            }
         }
     }
 
@@ -286,7 +350,7 @@ fn main() {
     };
     writeln!(
         out,
-        "{{\"schema\":\"pwaudit/1\",\"kind\":\"meta\",\"targets_sha256\":\"{}\",\"dict_sha256\":\"{}\",\"rules_sha256\":{},\"auth\":\"{}\",\"preset\":\"{}\",\"order\":\"{}\",\"mask\":{},\"mask_max_space\":{},\"budget_tries\":{},\"budget_time_ms\":{},\"max_ram_mb\":{},\"jobs\":{},\"score_sha256\":{},\"freq_sha256\":{}}}",
+        "{{\"schema\":\"pwaudit/1\",\"kind\":\"meta\",\"targets_sha256\":\"{}\",\"dict_sha256\":\"{}\",\"rules_sha256\":{},\"auth\":\"{}\",\"preset\":\"{}\",\"order\":\"{}\",\"mask\":{},\"mask_max_space\":{},\"budget_tries\":{},\"budget_time_ms\":{},\"max_ram_mb\":{},\"max_cost_ms\":{},\"kdf_calib\":{},\"jobs\":{},\"score_sha256\":{},\"freq_sha256\":{}}}",
         targets_sha,
         dict_sha,
         rules_sha_json,
@@ -298,29 +362,14 @@ fn main() {
         opt.budget_tries,
         opt.time_limit_ms,
         ram_json,
+        opt.max_cost_ms,
+        calib.as_json(),
         jobs,
         score_sha_json,
         freq_sha_json
     )
     .ok();
 
-    // 先按文件顺序解析全部目标；并行阶段只处理，不决定顺序。
-    let items: Vec<Result<Target, &'static str>> = {
-        let reader = BufReader::new(targets_bytes.as_slice());
-        let mut v = Vec::new();
-        for line in reader.lines() {
-            let line = match line {
-                Ok(l) => l,
-                Err(_) => continue,
-            };
-            let t = line.trim();
-            if t.is_empty() || t.starts_with('#') {
-                continue;
-            }
-            v.push(parse_target(t));
-        }
-        v
-    };
     let items = Arc::new(items);
 
     let deadline = if opt.time_limit_ms > 0 {
@@ -341,6 +390,7 @@ fn main() {
         let collected = Arc::clone(&collected);
         let score_model = Arc::clone(&score_model);
         let budget_tries = opt.budget_tries;
+        let cost_cap_ms = opt.max_cost_ms;
         handles.push(thread::spawn(move || loop {
             let i = next.fetch_add(1, Ordering::SeqCst);
             if i >= items.len() {
@@ -348,17 +398,14 @@ fn main() {
             }
             let started_one = Instant::now();
             let model_ref = score_model.as_ref().as_ref();
-            let outcome = match &items[i] {
-                Err(reason) => Outcome {
-                    verdict: Verdict::Unknown,
-                    found: None,
-                    via: None,
-                    tries: 0,
-                    budget_hit: None,
-                    reason: Some(*reason),
-                },
-                Ok(target) => audit_target(target, &rules, model_ref, budget_tries, deadline),
-            };
+            let outcome = audit_target(
+                &items[i],
+                &rules,
+                model_ref,
+                budget_tries,
+                deadline,
+                cost_cap_ms,
+            );
             let elapsed_ms = started_one.elapsed().as_millis() as u64;
             collected.lock().unwrap().push((i, outcome, elapsed_ms));
         }));
@@ -411,15 +458,22 @@ fn main() {
 
         writeln!(
             out,
-            "{{\"schema\":\"pwaudit/1\",\"id\":\"{}\",\"algo\":\"{}\",\"verdict\":\"{}\",\"found_sha256\":{},\"length\":{},\"via\":{},\"tries\":{},\"elapsed_ms\":{},\"budget_hit\":{},\"reason\":{}}}",
-            json_escape(parsed.as_ref().map(|t| t.id.as_str()).unwrap_or("(bad-input)")),
-            json_escape(parsed.as_ref().map(|t| t.algo_raw.as_str()).unwrap_or("(bad-input)")),
+            "{{\"schema\":\"pwaudit/1\",\"id\":\"{}\",\"algo\":\"{}\",\"kdf\":{},\"family\":\"{}\",\"verdict\":\"{}\",\"found_sha256\":{},\"length\":{},\"via\":{},\"tries\":{},\"elapsed_ms\":{},\"est_ms\":{},\"budget_hit\":{},\"reason\":{}}}",
+            json_escape(&parsed.id),
+            json_escape(&parsed.algo_raw),
+            parsed
+                .scheme
+                .as_ref()
+                .map(|s| s.params_json())
+                .unwrap_or_else(|_| "null".to_string()),
+            parsed.scheme.as_ref().map(|s| s.name()).unwrap_or("-"),
             outcome.verdict.as_str(),
             found_json,
             len_json,
             via_json,
             outcome.tries,
             elapsed_ms,
+            parsed.est_ms,
             match outcome.budget_hit {
                 Some(b) => format!("\"{}\"", b),
                 None => "null".to_string(),
@@ -431,7 +485,7 @@ fn main() {
         println!(
             "{}  {}  tries={}  elapsed={}ms",
             if outcome.verdict == Verdict::Cracked { "HIT " } else { "MISS" },
-            parsed.as_ref().map(|t| t.id.as_str()).unwrap_or("(bad-input)"),
+            parsed.id,
             outcome.tries,
             elapsed_ms
         );
@@ -466,23 +520,36 @@ fn main() {
     println!("台账：{}", out_path.display());
 }
 
-fn parse_target(line: &str) -> Result<Target, &'static str> {
-    if line.starts_with('{') {
+/// 把清单一行解成 (id, algo 原文, 方案)。`hash` 列必须是 PHC 串或十六进制摘要。
+fn parse_target(line: &str) -> (String, String, Result<Scheme, &'static str>) {
+    let (id, algo, hash) = if line.starts_with('{') {
         let id = json_field(line, "id").unwrap_or_default();
-        let algo = json_field(line, "algo").ok_or("missing_algo")?;
-        let hash = json_field(line, "hash").ok_or("missing_hash")?;
-        Ok(Target { id, algo_raw: algo, hash })
+        let algo = match json_field(line, "algo") {
+            Some(a) => a,
+            None => return (id, "(bad-input)".to_string(), Err("missing_algo")),
+        };
+        let hash = match json_field(line, "hash") {
+            Some(h) => h,
+            None => return (id, algo, Err("missing_hash")),
+        };
+        (id, algo, hash)
     } else {
         let parts: Vec<&str> = line.split('\t').collect();
         if parts.len() < 3 {
-            return Err("tsv_needs_id_algo_hash");
+            return (
+                parts.first().copied().unwrap_or("(bad-input)").to_string(),
+                "(bad-input)".to_string(),
+                Err("tsv_needs_id_algo_hash"),
+            );
         }
-        Ok(Target {
-            id: parts[0].to_string(),
-            algo_raw: parts[1].to_string(),
-            hash: parts[2].to_string(),
-        })
-    }
+        (
+            parts[0].to_string(),
+            parts[1].to_string(),
+            parts[2].to_string(),
+        )
+    };
+    let scheme = Scheme::parse(&algo, &hash);
+    (id, algo, scheme)
 }
 
 fn json_field(line: &str, key: &str) -> Option<String> {
@@ -537,15 +604,11 @@ fn audit_target(
     model: Option<&ScoreModel>,
     budget_tries: u64,
     deadline: Option<Instant>,
+    cost_cap_ms: u64,
 ) -> Outcome {
-    let algo = match Algo::parse(&target.algo_raw) {
-        Some(a) => a,
-        None => {
-            let reason = if is_slow_kdf(&target.algo_raw) {
-                "unsupported_kdf"
-            } else {
-                "unknown_algo"
-            };
+    let scheme = match &target.scheme {
+        Ok(s) => s,
+        Err(reason) => {
             return Outcome {
                 verdict: Verdict::Unknown,
                 found: None,
@@ -556,18 +619,19 @@ fn audit_target(
             };
         }
     };
-
-    let h = target.hash.trim().to_ascii_lowercase();
-    if h.len() != algo.hex_len() || !h.chars().all(|c| c.is_ascii_hexdigit()) {
+    // 闸门在跑之前判：慢哈希单候选就可能几秒，跑到一半再停没有意义。
+    if cost_cap_ms > 0 && target.est_ms > cost_cap_ms as f64 {
         return Outcome {
             verdict: Verdict::Unknown,
             found: None,
             via: None,
             tries: 0,
             budget_hit: None,
-            reason: Some("bad_input"),
+            reason: Some("cost_over_cap"),
         };
     }
+    // 慢哈希的一次判定本身就是毫秒级，按 4096 次才看表会把 --time-limit-ms 拖得很长。
+    let deadline_stride: u64 = if scheme.is_slow() { 1 } else { 4096 };
 
     let mut n: u64 = 0;
     let mut found: Option<String> = None;
@@ -576,7 +640,7 @@ fn audit_target(
 
     let mut visit = |cand: &str, r: &'static str| -> bool {
         if let Some(dl) = deadline {
-            if n % 4096 == 0 && Instant::now() >= dl {
+            if n.is_multiple_of(deadline_stride) && Instant::now() >= dl {
                 budget_hit = Some("time");
                 return false;
             }
@@ -586,7 +650,7 @@ fn audit_target(
             return false;
         }
         n += 1;
-        if algo.digest(cand) == h {
+        if scheme.matches(cand) {
             found = Some(cand.to_string());
             via = Some(r);
             return false;
@@ -623,11 +687,6 @@ fn audit_target(
     }
 }
 
-fn is_slow_kdf(s: &str) -> bool {
-    let l = s.to_ascii_lowercase();
-    l.contains("bcrypt") || l.contains("scrypt") || l.contains("argon") || l.contains("pbkdf")
-}
-
 fn parse_args() -> Opt {
     let args: Vec<String> = std::env::args().collect();
     if args.len() <= 1 {
@@ -635,7 +694,7 @@ fn parse_args() -> Opt {
             "用法：pwaudit --targets <jsonl|tsv> --dict <词表> --out <台账> --i-own-this \"<授权声明>\"\n\
              \x20      [--preset dict|basic|full|wide] [--rules <规则文件>] [--order word|class|rank|score] [--score <权重>] [--freq <词频>]\n\
              \x20      [--mask '?l?l?d?d'] [--mask-max-space N]\n\
-             \x20      [--budget-tries N] [--time-limit-ms N] [--max-ram-mb N] [--jobs N] [--expect-sha256 <hex>]"
+             \x20      [--budget-tries N] [--time-limit-ms N] [--max-ram-mb N] [--max-cost-ms N] [--jobs N] [--expect-sha256 <hex>]"
         );
         exit(2);
     }
@@ -686,6 +745,12 @@ fn parse_args() -> Opt {
                 opt.time_limit_ms = v.parse().unwrap_or_else(|_| {
                     eprintln!("--time-limit-ms 需要非负整数");
                     exit(2);
+                })
+            }
+            "--max-cost-ms" => {
+                opt.max_cost_ms = val().parse().unwrap_or_else(|_| {
+                    eprintln!("--max-cost-ms 需要一个非负整数");
+                    exit(2)
                 })
             }
             "--max-ram-mb" => {
