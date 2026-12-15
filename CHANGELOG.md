@@ -1,9 +1,15 @@
 # Changelog
 
 ## [Unreleased]
+### Changed（date 权重进训练 + 日期块大小更正）
+
+- `scripts/pwaudit_train.py` 新增 `date` 族（与 `src/date.rs` 同口径），同输入下其余 16 个权重与词频逐字复现；date 命中 56 → 权重 0.000256（§24）。
+- 该权重下 `date` 排在 `d1` 之后（前面累计 2 249 650 条），200 万预算吃不到（定向集 0/852、400 目标逐条同不开日期块）；250 万才吃到 256/852。
+- 更正 `date::count()` = 219 147（不是 182 062）；去重 182 623 个不同串，6 位 `DDMMYY` 重复 36 524 次；美式 MMDDYYYY 空间差为 219 147 → 292 196。
+
 ### Added（M3 日期块）
 
-- 新增 `src/date.rs`：`DDMMYYYY` / `YYYYMMDD` / `DDMMYY` 三种排版，年份 1900–2099，按「1970–2009 先来」的层序；空间 182 062 条，`date::count()` 可复算。
+- 新增 `src/date.rs`：`DDMMYYYY` / `YYYYMMDD` / `DDMMYY` 三种排版，年份 1900–2099，按「1970–2009 先来」的层序；空间 219 147 条（后更正），`date::count()` 可复算。
 - 规则文件新增 `dates = on|off`（`RuleSpec.dates`，默认关）；仓库带 `scripts/pwaudit_dates.rules`（basic + 日期块）。默认关，既有读数与 J7 不受影响。
 - 三序统一由一个 `emit_globals` 铺全局块（日期、掩码），`Block::Date` 参与 `score` / `feature` 的块排序，`SCORE_KEYS` 加 `date`。
 - 读数（`docs/results/M2-READINGS.md` §20）：定向集 852 条里真日期 281 条，0% → 91.1%，折算等权覆盖 +0.6pp；400 目标抽样看不见。代价：`class`/`rank` 里走不到，`score` 给权重时 p90 205 258 → 418 641。
