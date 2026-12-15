@@ -1,6 +1,16 @@
 # Changelog
 
 ## [Unreleased]
+### Added（PBKDF2-HMAC 接进慢哈希：passlib 三 ident）
+
+- 新增 `src/kdf/pbkdf2.rs`：认 passlib 的 `$pbkdf2$`（HMAC-SHA1）、`$pbkdf2-sha256$`、`$pbkdf2-sha512$`；盐与标签是 adapted base64（标准字母表，`+` 写成 `.`，无填充）。
+- `Scheme::Pbkdf2 { prf, rounds, salt, tag }`：判定走 `Scheme::matches` 唯一入口；成本单位 `rounds × 块数`；`params_json` = `{"family":"pbkdf2-sha256","rounds":N}`；`family` 为 `pbkdf2-sha1` / `pbkdf2-sha256` / `pbkdf2-sha512`，清单族列写 `pbkdf2` 也认。
+- 标定：`kdf_calib` 多一个 `pbkdf2` 数组（sha1 / sha256 / sha512），每个 PRF 量 1000 轮的实例得 ns/轮。
+- 参考向量六条由 passlib 生成、`hashlib.pbkdf2_hmac` 逐字节复核；另加成本单位、族名不匹配与形状拒绝用例。
+- 读数（`docs/results/M2-READINGS.md` §25）：四条目标各 29 次尝试命中，估计/实测 1.00–1.10×（复跑三次同范围，方向偏保守）；25 000 轮 `--max-cost-ms 5` 记 `cost_over_cap`、`tries=0`。
+- `scripts/pwaudit_replay.py` 认 `$pbkdf2…$`（`hashlib.pbkdf2_hmac` 重算）：四条合跑 `复核 4 条，失败 0 条`；改错明文立即 `[FAIL]`。
+- 边界：Django 的 `pbkdf2_sha256$…`、LDAP 的 `{PBKDF2-SHA256}` 前缀、`$6$` 等其它 crypt(3) 变体仍 `Unknown`。
+
 ### Changed（date 权重进训练 + 日期块大小更正）
 
 - `scripts/pwaudit_train.py` 新增 `date` 族（与 `src/date.rs` 同口径），同输入下其余 16 个权重与词频逐字复现；date 命中 56 → 权重 0.000256（§24）。

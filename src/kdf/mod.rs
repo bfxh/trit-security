@@ -12,6 +12,7 @@ mod blowfish;
 mod blowfish_tables;
 mod calib;
 mod crypt7;
+mod pbkdf2;
 mod scrypt;
 
 #[cfg(test)]
@@ -21,6 +22,7 @@ use pwaudit::target::Algo;
 
 pub use argon2::Variant;
 pub use calib::Calib;
+pub use pbkdf2::Prf;
 
 /// 一个目标对应的完整方案：快哈希只有算法，慢哈希还带盐与参数。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,6 +52,12 @@ pub enum Scheme {
         salt: Vec<u8>,
         tag: Vec<u8>,
     },
+    Pbkdf2 {
+        prf: Prf,
+        rounds: u32,
+        salt: Vec<u8>,
+        tag: Vec<u8>,
+    },
 }
 
 impl Scheme {
@@ -63,12 +71,14 @@ impl Scheme {
                 Scheme::Bcrypt { .. } => "bcrypt",
                 Scheme::Scrypt { .. } => "scrypt",
                 Scheme::Argon2 { variant, .. } => variant.name(),
+                Scheme::Pbkdf2 { prf, .. } => prf.name(),
                 Scheme::Fast { .. } => "fast",
             };
             if !family.is_empty()
                 && family != want
                 && !(family == "bcrypt" && want == "bcrypt")
                 && !(family == "argon2" && want.starts_with("argon2"))
+                && !(family == "pbkdf2" && want.starts_with("pbkdf2"))
             {
                 return Err("algo_hash_mismatch");
             }
@@ -102,6 +112,7 @@ impl Scheme {
             Scheme::Bcrypt { .. } => "bcrypt",
             Scheme::Scrypt { .. } => "scrypt",
             Scheme::Argon2 { variant, .. } => variant.name(),
+            Scheme::Pbkdf2 { prf, .. } => prf.name(),
         }
     }
 
@@ -144,6 +155,12 @@ impl Scheme {
                 };
                 argon2::hash(cand.as_bytes(), salt, &prm, tag.len(), *version) == *tag
             }
+            Scheme::Pbkdf2 {
+                prf,
+                rounds,
+                salt,
+                tag,
+            } => pbkdf2::derive(cand, salt, *prf, *rounds, tag.len()) == *tag,
         }
     }
 
@@ -155,6 +172,10 @@ impl Scheme {
             Scheme::Bcrypt { cost, .. } => 1u64 << (*cost).min(63),
             Scheme::Scrypt { log_n, r, p, .. } => (1u64 << (*log_n).min(63)).saturating_mul(*r as u64).saturating_mul(*p as u64),
             Scheme::Argon2 { m_kib, t, .. } => (*m_kib as u64).saturating_mul(*t as u64).max(1),
+            Scheme::Pbkdf2 { prf, rounds, tag, .. } => {
+                let blocks = tag.len().div_ceil(prf.hash_len()).max(1) as u64;
+                (*rounds as u64).saturating_mul(blocks)
+            }
         }
     }
 
@@ -170,6 +191,7 @@ impl Scheme {
                     .saturating_mul(n.saturating_add(*p as u64))
             }
             Scheme::Argon2 { m_kib, p, .. } => (u64::from(*m_kib) << 10) + 1024 * u64::from(*p),
+            Scheme::Pbkdf2 { .. } => 0,
         }
     }
 
@@ -199,6 +221,9 @@ impl Scheme {
                     variant.name()
                 )
             }
+            Scheme::Pbkdf2 { prf, rounds, .. } => {
+                format!("{{\"family\":\"{}\",\"rounds\":{rounds}}}", prf.name())
+            }
         }
     }
 
@@ -224,6 +249,9 @@ fn parse_phc(s: &str) -> Result<Scheme, &'static str> {
     }
     if let Some(rest) = s.strip_prefix("$7$") {
         return crypt7::parse(rest);
+    }
+    if s.starts_with("$pbkdf2") {
+        return pbkdf2::parse(s);
     }
     for (prefix, variant) in [
         ("$argon2id$", Variant::Id),
