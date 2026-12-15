@@ -126,6 +126,7 @@ pub struct RuleSpec {
     pub variants: Vec<Variant>,
     pub digit_max: u32,
     pub years: Option<(u32, u32)>,
+    pub dates: bool,
 }
 
 impl Default for RuleSpec {
@@ -134,6 +135,7 @@ impl Default for RuleSpec {
             variants: ALL_VARIANTS.to_vec(),
             digit_max: 100,
             years: None,
+            dates: false,
         }
     }
 }
@@ -145,21 +147,25 @@ impl RuleSpec {
                 variants: ALL_VARIANTS.to_vec(),
                 digit_max: 0,
                 years: None,
+                dates: false,
             },
             Preset::Basic => RuleSpec {
                 variants: ALL_VARIANTS.to_vec(),
                 digit_max: 100,
                 years: None,
+                dates: false,
             },
             Preset::Full => RuleSpec {
                 variants: ALL_VARIANTS.to_vec(),
                 digit_max: 10_000,
                 years: Some((1900, 2099)),
+                dates: false,
             },
             Preset::Wide => RuleSpec {
                 variants: WIDE_VARIANTS.to_vec(),
                 digit_max: 10_000,
                 years: Some((1900, 2099)),
+                dates: false,
             },
         }
     }
@@ -188,6 +194,7 @@ impl RuleSpec {
             variants: Vec::new(),
             digit_max: 100,
             years: None,
+            dates: false,
         };
         let mut seen_variants = false;
         for (no, raw) in text.lines().enumerate() {
@@ -233,6 +240,14 @@ impl RuleSpec {
                         return Err(format!("第 {} 行：digit_max {} 超过 1e7 上限", no + 1, n));
                     }
                     spec.digit_max = n;
+                }
+                "dates" => {
+                    let m = val.trim();
+                    spec.dates = match m {
+                        "on" => true,
+                        "off" => false,
+                        _ => return Err(format!("第 {} 行：dates 只接受 on / off", no + 1)),
+                    }
                 }
                 "years" => {
                     if val.eq_ignore_ascii_case("off") || val == "0" {
@@ -464,10 +479,24 @@ impl Rules {
             }
         }
 
-        if let Some(m) = &self.mask {
-            tries += mask_for_each(m, f);
+        if !self.emit_globals(f, &mut tries) {
+            return tries;
         }
         tries
+    }
+
+    /// 全局块（不随词展开）：日期、掩码。
+    fn emit_globals<F>(&self, f: &mut F, tries: &mut u64) -> bool
+    where
+        F: FnMut(&str, &'static str) -> bool,
+    {
+        if !crate::date::emit(&self.spec, f, tries) {
+            return false;
+        }
+        if let Some(m) = &self.mask {
+            *tries += mask_for_each(m, f);
+        }
+        true
     }
 
     /// 按规则类别铺开：数字从小到大、年份从新到旧。候选集合与 `Word` 相同。
@@ -515,8 +544,8 @@ impl Rules {
             }
         }
 
-        if let Some(m) = &self.mask {
-            tries += mask_for_each(m, f);
+        if !self.emit_globals(f, &mut tries) {
+            return tries;
         }
         tries
     }
@@ -602,8 +631,8 @@ impl Rules {
             }
         }
 
-        if let Some(m) = &self.mask {
-            tries += mask_for_each(m, f);
+        if !self.emit_globals(f, &mut tries) {
+            return tries;
         }
         tries
     }
@@ -681,6 +710,7 @@ impl Rules {
                     }
                 }
             }
+            Block::Date => return crate::date::emit(&self.spec, f, tries),
             Block::Symbol | Block::Sep | Block::Pad4 => {
                 let var = match block {
                     Block::Symbol => Variant::Symbol,
@@ -707,9 +737,9 @@ impl Rules {
 }
 
 /// 打分排序支持的块键。缺省的键按 0 处理（同权重退回 `rank` 的块序）。
-pub const SCORE_KEYS: [&str; 16] = [
+pub const SCORE_KEYS: [&str; 17] = [
     "v:dict", "v:lower", "v:upper", "v:cap", "v:rev", "v:dup", "v:leet", "d1", "d2", "d3", "year",
-    "symbol", "sep", "d4", "pad4", "mask",
+    "symbol", "sep", "d4", "pad4", "mask", "date",
 ];
 
 #[derive(Clone, Copy)]
@@ -717,6 +747,7 @@ enum Block {
     Variant(Variant),
     Digits(u32, u32),
     Year,
+    Date,
     Symbol,
     Sep,
     Pad4,
@@ -732,6 +763,7 @@ fn blocks() -> Vec<Block> {
     out.push(Block::Digits(10, 100));
     out.push(Block::Digits(100, 1_000));
     out.push(Block::Year);
+    out.push(Block::Date);
     out.push(Block::Symbol);
     out.push(Block::Sep);
     out.push(Block::Digits(1_000, 10_000));
@@ -758,6 +790,7 @@ impl Block {
             Block::Digits(100, 1_000) => "d3",
             Block::Digits(_, _) => "d4",
             Block::Year => "year",
+            Block::Date => "date",
             Block::Symbol => "symbol",
             Block::Sep => "sep",
             Block::Pad4 => "pad4",
@@ -780,7 +813,7 @@ impl Block {
             Block::Digits(0, 10) => 10,
             Block::Digits(10, 100) => 11,
             Block::Digits(100, 1_000) => 12,
-            Block::Year => 13,
+            Block::Year | Block::Date => 13,
             Block::Symbol => 14,
             Block::Sep => 15,
             Block::Digits(_, _) => 16,

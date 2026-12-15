@@ -1,6 +1,13 @@
 # Changelog
 
 ## [Unreleased]
+### Added（M3 日期块）
+
+- 新增 `src/date.rs`：`DDMMYYYY` / `YYYYMMDD` / `DDMMYY` 三种排版，年份 1900–2099，按「1970–2009 先来」的层序；空间 182 062 条，`date::count()` 可复算。
+- 规则文件新增 `dates = on|off`（`RuleSpec.dates`，默认关）；仓库带 `scripts/pwaudit_dates.rules`（basic + 日期块）。默认关，既有读数与 J7 不受影响。
+- 三序统一由一个 `emit_globals` 铺全局块（日期、掩码），`Block::Date` 参与 `score` / `feature` 的块排序，`SCORE_KEYS` 加 `date`。
+- 读数（`docs/results/M2-READINGS.md` §20）：852 条日期口令 0% → 30.0%，折算等权覆盖 +0.6pp；400 目标抽样看不见。代价：`class`/`rank` 里走不到，`score` 给权重时 p90 205 258 → 418 641。
+
 ### Changed（数字后缀层序：按公开频次排后缀）
 
 - 新增 `src/digit_order.rs`：0–9 与 10–99 两层按 zxcvbn 训练片（前 20 000 条，按口令频次加权）降序排成常量表（`1` 77 399 次、`12` 3 617 次，`93`–`98` 为 0）。`score` / `feature` 走 `emit_block` 的数字块改用这张表，3 位以上仍升序；`rank` / `class` 的 `for_each_by_rank` 保持升序，读数逐位不变。
