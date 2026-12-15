@@ -47,6 +47,7 @@
 ```
 crates/pwaudit/
   src/main.rs      # CLI、预算、标定、调度、台账写出
+  src/sched.rs     # 毫秒预算调度：总估计毫秒均分后换算每目标尝试配额
   src/lib.rs       # 对外 API：audit(list, rules, budget) -> Verdict
   src/target.rs    # 快哈希识别 + 零依赖哈希实现 + 自校验
   src/rules.rs     # 候选生成（字典 / 变异 / 掩码），规则逐条自证；预设 dict|basic|full|wide 写在代码里
@@ -60,7 +61,7 @@ crates/pwaudit/
   src/kdf/blake2b.rs         # BLAKE2b（argon2 的哈希核）
   src/kdf/argon2.rs          # Argon2 d / i / id 共用填充核（版本只改 H_0 版本字与后续 pass 的覆盖/XOR）
   src/kdf/argon2_phc.rs      # `$argon2*$[v=16|v=19]$m=..$salt$tag` 解析
-  src/kdf/pbkdf2.rs          # PBKDF2-HMAC：passlib 三 ident，ab64 盐/标签
+  src/kdf/pbkdf2.rs          # PBKDF2-HMAC：passlib 三 ident + Django / LDAP 外壳
   src/kdf/base64.rs          # bcrypt 字母表与 PHC 字母表两套 base64
   src/kdf/crypt7.rs          # crypt(3) 的 `$`（scrypt）：参数与标签小端打包，盐不编码
   src/kdf/tests.rs           # 三族慢哈希的参考向量（Python ground truth）
@@ -82,11 +83,11 @@ M0 实际落在本仓根目录的 `src/`（独立 crate，不占主仓 cargo wor
      不引第三方 TOML 解析器以保持零依赖；未知键 / 未知变体 / 重复变体 / 越界区间一律报错。
      展开型变体（`symbol` / `sep` / `pad4`）各自带固定 `width()`，候选总数仍可先算后跑。
 2.1 **kdf/**（M2）：慢哈希走 PHC 串，参数全部从清单读，不从命令行猜。
-   - 认 `$2a$ / $2b$ / $2y$`（bcrypt）、`$scrypt$ln=..,r=..,p=..$salt$tag`、`$argon2id|i|d$v=16|v=19$m=..,t=..,p=..$salt$tag`、`$pbkdf2(-sha256|-sha512)?$<rounds>$<盐>$<标签>`（passlib 的 ab64 盐/标签）；
+   - 认 `$2a$ / $2b$ / $2y$`（bcrypt）、`$scrypt$ln=..,r=..,p=..$salt$tag`、`$argon2id|i|d$v=16|v=19$m=..,t=..,p=..$salt$tag`、`$pbkdf2(-sha256|-sha512)?$<rounds>$<盐>$<标签>`（passlib 的 ab64 盐/标签）、Django `pbkdf2_sha256$<rounds>$<原文盐>$<带填充标准 base64 标签>` / `pbkdf2_sha1$…`、LDAP `{PBKDF2-SHA256|SHA512|SHA1|}<rounds>$<ab64 盐>$<ab64 标签>`（`{PBKDF2}` 是 SHA-1）；外壳 algo 列归一后比对（小写、`_`→`-`、去 `{}`）；
    - 口径分开：`matches()` 只比字节（唯一判定入口）；`cost_units()` 与 `mem_bytes()` 只喂 ETA、闸门与内存预算，**不参与判定**；
    - 参数缺失/越界/族与串不符一律 `Unknown`，理由分别是 `unsupported_kdf` / `bad_input` / `algo_hash_mismatch` / `unsupported_param` / `unsupported_version`；
    - 单候选成本闸门 `--max-cost-ms`（0=不设）：超过就记 `Unknown(cost_over_cap)` 且 `tries=0`，不跑到一半再停。
-3. **main.rs**：预算三件——`--budget-tries`、`--time-limit-ms` 收敛为 `NotWithinBudget`（`budget_hit` 写清是哪个先耗光）；`--max-ram-mb` 在运行前按「清单 + 词表 + 规则文件 + 每线程 1 MiB + 每线程 KDF 峰值」估峰值（argon2 的 `m` 是兆级，不算进去会静默 OOM），超限退出 3——内存不足是运行级拒绝，不伪装成 `NotWithinBudget`。
+3. **main.rs / sched.rs**：预算四件——`--budget-tries`、`--time-limit-ms`、`--budget-ms` 收敛为 `NotWithinBudget`（`budget_hit` 写清是 `tries` / `time` / `ms` 哪个先耗光）；`--budget-ms B` 是静态等估计毫秒配额：每目标配额 `floor((B/N)/c_t)`（慢哈希用 `kdf_calib.est_ms`、快哈希用实测 `fast_try_ns`），N 排除解析失败与被 `--max-cost-ms` 闸掉的目标，再以 `--budget-tries` 封顶，剩余不重分配；meta 记 `budget_ms` / `fast_try_ns`。`--max-ram-mb` 在运行前按「清单 + 词表 + 规则文件 + 每线程 1 MiB + 每线程 KDF 峰值」估峰值（argon2 的 `m` 是兆级，不算进去会静默 OOM），超限退出 3——内存不足是运行级拒绝，不伪装成 `NotWithinBudget`。
    并行用 `--jobs N` **按目标分片**（一个目标只由一个线程跑完，结果按输入顺序落台账）：按候选分片会让 `tries` 随调度漂移、破坏 J2；按目标分片时 1 线程与 N 线程的目标行逐字段一致，已实测。
 4. **metrics.rs**：`tries/s`、单目标耗时 p50/p90、命中按规则归因（哪条规则贡献了多少命中）。
 5. **台账**：`audit.jsonl`，schema `pwaudit/1`，一行一目标：
@@ -156,7 +157,8 @@ M0–M2 实测读数与逐条证据见 [`../results/M0-READINGS.md`](../results/
 
 - **未在真实口令集上评测**（也不该有）：合成语料的分布不代表任何真实人群，命中率只能读作「这套规则在这个语料上」。
 - **未实现 GPU 核**：M0 只有 CPU；与外部工具的对比只在 CPU 上成立。
-- **慢哈希的覆盖边界**：只做 bcrypt(`$2a/$2b/$2y`) / scrypt（两种写法：`$scrypt$` PHC 与 crypt(3) 的 `$7$`）/ argon2(d/i/id，v=16 与 v=19) / PBKDF2-HMAC（passlib 的 `$pbkdf2$` / `$pbkdf2-sha256$` / `$pbkdf2-sha512$`，读数见 M2-READINGS §25）；Django 的 `pbkdf2_sha256$…`、LDAP 前缀与其它 crypt(3) 变体遇到就 `Unknown`，不猜参数。
+- **慢哈希的覆盖边界**：只做 bcrypt(`$2a/$2b/$2y`) / scrypt（两种写法：`$scrypt$` PHC 与 crypt(3) 的 `$7$`）/ argon2(d/i/id，v=16 与 v=19) / PBKDF2-HMAC（passlib 三 ident §25；Django 与 LDAP 外壳 §26）；`$6$` 等其它 crypt(3) 变体遇到就 `Unknown`，不猜参数。
+- **毫秒预算调度（§27）**：只做静态等估计毫秒配额（不重分配、不建模各目标不同先验）；快哈希 `fast_try_ns` 只量 `matches` 哈希核（完整管线约慢 1.3×），慢哈希标定有噪声；与 `--time-limit-ms` 同属运行时预算，不承诺 J2 逐字节复现（配额可由台账 meta 复算）。
 - **慢哈希没有候选级并行**：一个目标一个线程，`--jobs` 的加速比只看清单条数。
 - **成本是粗粒度单位**：`2^cost` / `N·r·p` / `m·t` 只是同族可比的工作量，跨族不可比，所以只用同族标定系数换算 ETA，不做跨算法强度结论。
 - **ETA 是量出来的，不是推出来的**：`kdf_calib` 随时钟、内存带宽、编译器版本漂移，换机器必须重新标定。按 `m` 分档后本机六条目标估/实测在 0.88–1.03×，但大 `m` 一侧仍可能偏乐观约 10%（`docs/results/M2-READINGS.md` §2–§3）；`F` 与 `c` 的拆分由两次测量的差值决定，噪声大时会漂。

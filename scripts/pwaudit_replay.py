@@ -161,6 +161,35 @@ def verify_kdf(phc: str, password: str) -> str:
         except (ValueError, TypeError):
             return "mismatch"
         return "ok" if got == tag else "mismatch"
+    if phc.startswith("pbkdf2_sha1$") or phc.startswith("pbkdf2_sha256$"):
+        # Django：盐是 UTF-8 原文，标签是带填充的标准 base64。
+        body = phc.split("$")
+        if len(body) != 4:
+            return "mismatch"
+        digest = {"pbkdf2_sha1": "sha1", "pbkdf2_sha256": "sha256"}[body[0]]
+        try:
+            tag = base64.b64decode(body[3], validate=True)
+            got = hashlib.pbkdf2_hmac(digest, pw, body[2].encode(), int(body[1]), dklen=len(tag))
+        except (ValueError, TypeError):
+            return "mismatch"
+        return "ok" if got == tag else "mismatch"
+    if phc.startswith("{PBKDF2"):
+        # LDAP：`{PBKDF2-SHA256}1000$<ab64 盐>$<ab64 标签>`；`{PBKDF2}` 是 SHA-1。
+        try:
+            head, rest = phc.split("}", 1)
+            digest = {
+                "{PBKDF2": "sha1",
+                "{PBKDF2-SHA1": "sha1",
+                "{PBKDF2-SHA256": "sha256",
+                "{PBKDF2-SHA512": "sha512",
+            }[head]
+            rounds_s, salt_s, tag_s = rest.split("$")
+            salt = ab64_decode(salt_s)
+            tag = ab64_decode(tag_s)
+            got = hashlib.pbkdf2_hmac(digest, pw, salt, int(rounds_s), dklen=len(tag))
+        except (ValueError, TypeError):
+            return "mismatch"
+        return "ok" if got == tag else "mismatch"
     if phc.startswith("$argon2"):
         try:
             from argon2 import PasswordHasher

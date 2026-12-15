@@ -6,7 +6,7 @@
 
 use pwaudit::target::{sha1, sha256, sha512};
 
-use super::Scheme;
+use super::{base64, Scheme};
 
 /// 三种 PRF 之一。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,6 +133,68 @@ pub(crate) fn parse(s: &str) -> Result<Scheme, &'static str> {
     })
 }
 
+/// Django 的 `pbkdf2_sha256$…` / `pbkdf2_sha1$…`：盐是 UTF-8 原文，标签是带填充的标准 base64。
+pub(crate) fn parse_django(s: &str) -> Option<Result<Scheme, &'static str>> {
+    for (prefix, prf) in [("pbkdf2_sha256$", Prf::Sha256), ("pbkdf2_sha1$", Prf::Sha1)] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            return Some(parse_fields(prf, rest, true));
+        }
+    }
+    None
+}
+
+/// LDAP（passlib `ldap_pbkdf2_*`）：`{PBKDF2-SHA256}1000$<ab64 盐>$<ab64 标签>`；
+/// `{PBKDF2}`（passlib 的写法）与 `{PBKDF2-SHA1}` 都是 SHA-1。
+pub(crate) fn parse_ldap(s: &str) -> Option<Result<Scheme, &'static str>> {
+    let (ident, rest) = s.strip_prefix('{')?.split_once('}')?;
+    let up = ident.to_ascii_uppercase();
+    if !up.starts_with("PBKDF2") {
+        return None;
+    }
+    let prf = match up.as_str() {
+        "PBKDF2" | "PBKDF2-SHA1" => Prf::Sha1,
+        "PBKDF2-SHA256" => Prf::Sha256,
+        "PBKDF2-SHA512" => Prf::Sha512,
+        _ => return Some(Err("unsupported_kdf")),
+    };
+    Some(parse_fields(prf, rest, false))
+}
+
+/// 这条串看起来是 Django / LDAP 外壳，交给上面两个解析器，不当成 hex 快哈希。
+pub(crate) fn looks_aliased(s: &str) -> bool {
+    s.starts_with("pbkdf2_sha") || s.starts_with('{')
+}
+
+/// 两种外壳共用 `<轮数>$<盐>$<标签>` 三段；`django=true` 时盐按原文、标签按带填充标准 base64。
+fn parse_fields(prf: Prf, rest: &str, django: bool) -> Result<Scheme, &'static str> {
+    let parts: Vec<&str> = rest.split('$').collect();
+    if parts.len() != 3 {
+        return Err("bad_input");
+    }
+    let rounds: u32 = parts[0].parse().map_err(|_| "bad_input")?;
+    if rounds == 0 {
+        return Err("bad_input");
+    }
+    let (salt, tag) = if django {
+        let tag = base64::phc_decode(parts[2].trim_end_matches('=')).ok_or("bad_input")?;
+        (parts[1].as_bytes().to_vec(), tag)
+    } else {
+        (
+            ab64_decode(parts[1]).ok_or("bad_input")?,
+            ab64_decode(parts[2]).ok_or("bad_input")?,
+        )
+    };
+    if salt.is_empty() || salt.len() > 1024 || tag.is_empty() || tag.len() > 1024 {
+        return Err("bad_input");
+    }
+    Ok(Scheme::Pbkdf2 {
+        prf,
+        rounds,
+        salt,
+        tag,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::Scheme;
@@ -223,6 +285,113 @@ mod tests {
         assert_eq!(
             Scheme::parse("pbkdf2", "$pbkdf2-md5$1000$c29tZXNhbHQ$aaaaaaaa"),
             Err("unsupported_kdf")
+        );
+    }
+
+    /// Django 向量：passlib 的 `django_pbkdf2_sha1` / `django_pbkdf2_sha256` 生成，
+    /// `hashlib.pbkdf2_hmac` 复核；盐是 UTF-8 原文，标签是带 `=` 填充的标准 base64。
+    #[test]
+    fn pbkdf2_django_vectors() {
+        for (hash, pw, algo, want) in [
+            (
+                "pbkdf2_sha256$1000$somesalt$j4Aa14inUtOh7Sg/D7hH54ohymuHNQD4+ccfhepGWAY=",
+                "password",
+                "pbkdf2_sha256",
+                Prf::Sha256,
+            ),
+            (
+                "pbkdf2_sha256$1000$Ab3dEf9hIj$QShbgxYsZnXjhksZAoqLLITiSuav2roa6VxUQdnS0C4=",
+                "pass word!",
+                "pbkdf2_sha256",
+                Prf::Sha256,
+            ),
+            (
+                "pbkdf2_sha1$1000$somesalt$nhpKdz3UCE/OUeC0aLwb8Rne5X8=",
+                "password",
+                "pbkdf2_sha1",
+                Prf::Sha1,
+            ),
+            (
+                "pbkdf2_sha1$1000$Ab3dEf9hIj$TMeE1CwCcKtgd4tUSvjwepLAgJo=",
+                "pass word!",
+                "pbkdf2_sha1",
+                Prf::Sha1,
+            ),
+        ] {
+            let s = Scheme::parse(algo, hash).expect("应能解析 Django pbkdf2 串");
+            assert!(s.matches(pw), "{hash} 应命中");
+            assert!(!s.matches(&format!("{pw} ")), "{hash} 不应命中错误口令");
+            match &s {
+                Scheme::Pbkdf2 { prf, rounds, .. } => {
+                    assert_eq!(*prf, want);
+                    assert_eq!(*rounds, 1000);
+                }
+                other => panic!("{other:?} 不是 pbkdf2"),
+            }
+            assert_eq!(s.name(), want.name());
+        }
+        let h = "pbkdf2_sha256$1000$somesalt$j4Aa14inUtOh7Sg/D7hH54ohymuHNQD4+ccfhepGWAY=";
+        assert!(Scheme::parse("pbkdf2", h).is_ok(), "族列写 pbkdf2 也认");
+        assert_eq!(Scheme::parse("bcrypt", h), Err("algo_hash_mismatch"));
+        assert_eq!(
+            Scheme::parse("pbkdf2_sha256", "pbkdf2_sha256$0$x$y"),
+            Err("bad_input")
+        );
+    }
+
+    /// LDAP 向量：passlib 的 `ldap_pbkdf2_sha1` / `_sha256` / `_sha512` 生成；
+    /// `{PBKDF2}` 是 passlib 对 SHA-1 的 ident，`{PBKDF2-SHA1}` 也认。
+    #[test]
+    fn pbkdf2_ldap_vectors() {
+        for (hash, pw, algo, want) in [
+            (
+                "{PBKDF2}1000$c29tZXNhbHQ$nhpKdz3UCE/OUeC0aLwb8Rne5X8",
+                "password",
+                "{PBKDF2}",
+                Prf::Sha1,
+            ),
+            (
+                "{PBKDF2-SHA1}1000$c29tZXNhbHQ$nhpKdz3UCE/OUeC0aLwb8Rne5X8",
+                "password",
+                "{PBKDF2-SHA1}",
+                Prf::Sha1,
+            ),
+            (
+                "{PBKDF2-SHA256}1000$c29tZXNhbHQ$j4Aa14inUtOh7Sg/D7hH54ohymuHNQD4.ccfhepGWAY",
+                "password",
+                "{PBKDF2-SHA256}",
+                Prf::Sha256,
+            ),
+            (
+                "{PBKDF2-SHA512}1000$c29tZXNhbHQ$pArTsT8AahzxmI5OZcxKNw2o4l9qiKwc5zbWR8bo8900Q7MYRcodIEijxiztL4hDlWTfVLTSRiLheMi39WU5Yw",
+                "password",
+                "{PBKDF2-SHA512}",
+                Prf::Sha512,
+            ),
+        ] {
+            let s = Scheme::parse(algo, hash).expect("应能解析 LDAP pbkdf2 串");
+            assert!(s.matches(pw), "{hash} 应命中");
+            assert!(!s.matches(&format!("{pw} ")), "{hash} 不应命中错误口令");
+            match &s {
+                Scheme::Pbkdf2 { prf, rounds, .. } => {
+                    assert_eq!(*prf, want);
+                    assert_eq!(*rounds, 1000);
+                }
+                other => panic!("{other:?} 不是 pbkdf2"),
+            }
+            assert_eq!(s.name(), want.name());
+        }
+        let h = "{PBKDF2-SHA256}1000$c29tZXNhbHQ$j4Aa14inUtOh7Sg/D7hH54ohymuHNQD4.ccfhepGWAY";
+        assert!(Scheme::parse("pbkdf2", h).is_ok(), "族列写 pbkdf2 也认");
+        assert!(Scheme::parse("pbkdf2-sha256", h).is_ok(), "短横线族名也认");
+        assert_eq!(Scheme::parse("bcrypt", h), Err("algo_hash_mismatch"));
+        assert_eq!(
+            Scheme::parse("pbkdf2", "{PBKDF2-MD5}1000$c29tZXNhbHQ$AAAAAAAA"),
+            Err("unsupported_kdf")
+        );
+        assert_eq!(
+            Scheme::parse("pbkdf2", "{PBKDF2-SHA256}0$c29tZXNhbHQ$AAAAAAAA"),
+            Err("bad_input")
         );
     }
 }

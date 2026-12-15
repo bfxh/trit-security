@@ -18,6 +18,7 @@ use pwaudit::rules::{mask_space, Order, Preset, RuleSpec, Rules, ScoreModel};
 use pwaudit::target::sha256;
 
 mod kdf;
+mod sched;
 
 use crate::kdf::{Calib, Scheme};
 
@@ -51,6 +52,7 @@ struct Opt {
     freq: Option<PathBuf>,
     budget_tries: u64,
     time_limit_ms: u64,
+    budget_ms: u64,
     max_ram_mb: Option<u64>,
     max_cost_ms: u64,
     jobs: usize,
@@ -73,6 +75,7 @@ impl Default for Opt {
             freq: None,
             budget_tries: 1_000_000,
             time_limit_ms: 0,
+            budget_ms: 0,
             max_ram_mb: None,
             max_cost_ms: 0,
             jobs: 1,
@@ -266,6 +269,19 @@ fn main() {
         }
     }
 
+    let (quotas, fast_try_ns) = if opt.budget_ms > 0 {
+        sched::plan(
+            &items,
+            &calib,
+            opt.budget_ms,
+            opt.budget_tries,
+            opt.max_cost_ms,
+        )
+    } else {
+        (vec![opt.budget_tries; items.len()], 0.0)
+    };
+    let quotas = Arc::new(quotas);
+
     let targets_sha = pwaudit::target::hex(&sha256(&targets_bytes));
     let dict_sha = pwaudit::target::hex(&sha256(&dict_bytes));
 
@@ -374,7 +390,7 @@ fn main() {
     };
     writeln!(
         out,
-        "{{\"schema\":\"pwaudit/1\",\"kind\":\"meta\",\"targets_sha256\":\"{}\",\"dict_sha256\":\"{}\",\"rules_sha256\":{},\"auth\":\"{}\",\"preset\":\"{}\",\"order\":\"{}\",\"mask\":{},\"mask_max_space\":{},\"budget_tries\":{},\"budget_time_ms\":{},\"max_ram_mb\":{},\"max_cost_ms\":{},\"kdf_calib\":{},\"jobs\":{},\"score_sha256\":{},\"freq_sha256\":{}}}",
+        "{{\"schema\":\"pwaudit/1\",\"kind\":\"meta\",\"targets_sha256\":\"{}\",\"dict_sha256\":\"{}\",\"rules_sha256\":{},\"auth\":\"{}\",\"preset\":\"{}\",\"order\":\"{}\",\"mask\":{},\"mask_max_space\":{},\"budget_tries\":{},\"budget_time_ms\":{},\"budget_ms\":{},\"fast_try_ns\":{:.6},\"max_ram_mb\":{},\"max_cost_ms\":{},\"kdf_calib\":{},\"jobs\":{},\"score_sha256\":{},\"freq_sha256\":{}}}",
         targets_sha,
         dict_sha,
         rules_sha_json,
@@ -385,6 +401,8 @@ fn main() {
         opt.mask_max_space,
         opt.budget_tries,
         opt.time_limit_ms,
+        opt.budget_ms,
+        fast_try_ns,
         ram_json,
         opt.max_cost_ms,
         calib.as_json(),
@@ -405,6 +423,7 @@ fn main() {
     let collected: Arc<Mutex<Vec<(usize, Outcome, u64)>>> =
         Arc::new(Mutex::new(Vec::with_capacity(items.len())));
 
+    let budget_label: &'static str = if opt.budget_ms > 0 { "ms" } else { "tries" };
     let started = Instant::now();
     let mut handles = Vec::with_capacity(jobs);
     for _ in 0..jobs {
@@ -414,7 +433,7 @@ fn main() {
         let collected = Arc::clone(&collected);
         let score_model = Arc::clone(&score_model);
         let feature_order = feature_order.clone();
-        let budget_tries = opt.budget_tries;
+        let quotas = Arc::clone(&quotas);
         let cost_cap_ms = opt.max_cost_ms;
         handles.push(thread::spawn(move || loop {
             let i = next.fetch_add(1, Ordering::SeqCst);
@@ -428,7 +447,7 @@ fn main() {
                 &rules,
                 model_ref,
                 feature_order.as_ref().map(|v| v.as_slice()),
-                budget_tries,
+                (quotas[i], budget_label),
                 deadline,
                 cost_cap_ms,
             );
@@ -640,10 +659,11 @@ fn audit_target(
     rules: &Rules,
     model: Option<&ScoreModel>,
     feature: Option<&[(String, &'static str)]>,
-    budget_tries: u64,
+    budget: (u64, &'static str),
     deadline: Option<Instant>,
     cost_cap_ms: u64,
 ) -> Outcome {
+    let (budget_tries, budget_label) = budget;
     let scheme = match &target.scheme {
         Ok(s) => s,
         Err(reason) => {
@@ -684,7 +704,7 @@ fn audit_target(
             }
         }
         if n >= budget_tries {
-            budget_hit = Some("tries");
+            budget_hit = Some(budget_label);
             return false;
         }
         n += 1;
@@ -740,7 +760,7 @@ fn parse_args() -> Opt {
             "用法：pwaudit --targets <jsonl|tsv> --dict <词表> --out <台账> --i-own-this \"<授权声明>\"\n\
              \x20      [--preset dict|basic|full|wide] [--rules <规则文件>] [--order word|class|rank|score|feature] [--score <权重>] [--freq <词频>]\n\
              \x20      [--mask '?l?l?d?d'] [--mask-max-space N]\n\
-             \x20      [--budget-tries N] [--time-limit-ms N] [--max-ram-mb N] [--max-cost-ms N] [--jobs N] [--expect-sha256 <hex>]"
+             \x20      [--budget-tries N] [--time-limit-ms N] [--budget-ms N] [--max-ram-mb N] [--max-cost-ms N] [--jobs N] [--expect-sha256 <hex>]"
         );
         exit(2);
     }
@@ -790,6 +810,13 @@ fn parse_args() -> Opt {
                 let v = val();
                 opt.time_limit_ms = v.parse().unwrap_or_else(|_| {
                     eprintln!("--time-limit-ms 需要非负整数");
+                    exit(2);
+                })
+            }
+            "--budget-ms" => {
+                let v = val();
+                opt.budget_ms = v.parse().unwrap_or_else(|_| {
+                    eprintln!("--budget-ms 需要非负整数（0 表示不启用毫秒调度）");
                     exit(2);
                 })
             }

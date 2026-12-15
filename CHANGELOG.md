@@ -1,6 +1,14 @@
 # Changelog
 
 ## [Unreleased]
+### Added（毫秒预算调度 + Django/LDAP PBKDF2 外壳）
+
+- 新增 `src/sched.rs` 与 `--budget-ms B`：静态等估计毫秒配额，快哈希用实测 `fast_try_ns`、慢哈希用 `kdf_calib.est_ms`，N 排除解析失败与 `--max-cost-ms` 闸掉的目标；配额 `floor((B/N)/c_t)` 再以 `--budget-tries` 封顶；耗尽记 `not_within_budget` + `budget_hit="ms"`；meta 增 `budget_ms` / `fast_try_ns`。
+- PBKDF2 增 Django `pbkdf2_sha256$…` / `pbkdf2_sha1$…` 与 LDAP `{PBKDF2-SHA256|SHA512|SHA1|}` 外壳（内部仍落 `Scheme::Pbkdf2`）；`Scheme::parse` 族名归一（小写、`_`→`-`、去 `{}`）；`scripts/pwaudit_replay.py` 同步支持两种外壳。
+- 新增 Django 4 条 / LDAP 4 条向量（passlib 生成、`hashlib.pbkdf2_hmac` 复核）与 `sched` 两条单测；测试 27 passed。
+- 读数（`docs/results/M2-READINGS.md` §26–§27）：五种别名外壳 8 次尝试全命中、replay 5/5；混合语料 B=600 命中 0→9、B=2000 4→11；本仓二进制 seed1 B=600 复核 9 命中、replay 12/12。
+- 边界：`$6$` 等其它 crypt(3) 变体仍 `Unknown`；`--budget-ms` 与 `--time-limit-ms` 同属运行时预算，不承诺 J2 逐字节复现。
+
 ### Added（PBKDF2-HMAC 接进慢哈希：passlib 三 ident）
 
 - 新增 `src/kdf/pbkdf2.rs`：认 passlib 的 `$pbkdf2$`（HMAC-SHA1）、`$pbkdf2-sha256$`、`$pbkdf2-sha512$`；盐与标签是 adapted base64（标准字母表，`+` 写成 `.`，无填充）。

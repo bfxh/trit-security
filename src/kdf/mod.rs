@@ -64,8 +64,9 @@ impl Scheme {
     /// 从清单的 (algo, hash) 两列解析。错误串就是台账里的 `reason`。
     pub fn parse(algo: &str, hash: &str) -> Result<Scheme, &'static str> {
         let h = hash.trim();
-        if h.starts_with('$') {
-            let family = algo.trim().to_ascii_lowercase();
+        if h.starts_with('$') || pbkdf2::looks_aliased(h) {
+            let family = algo.trim().to_ascii_lowercase().replace('_', "-");
+            let family = family.trim_matches(|c| c == '{' || c == '}');
             let s = parse_phc(h)?;
             let want = match &s {
                 Scheme::Bcrypt { .. } => "bcrypt",
@@ -76,7 +77,6 @@ impl Scheme {
             };
             if !family.is_empty()
                 && family != want
-                && !(family == "bcrypt" && want == "bcrypt")
                 && !(family == "argon2" && want.starts_with("argon2"))
                 && !(family == "pbkdf2" && want.starts_with("pbkdf2"))
             {
@@ -240,6 +240,11 @@ fn is_slow_name(s: &str) -> bool {
 
 /// 解析模块化 crypt 串；只认本仓实测过的族（bcrypt / scrypt PHC / $7$ / argon2）。
 fn parse_phc(s: &str) -> Result<Scheme, &'static str> {
+    if !s.starts_with('$') {
+        return pbkdf2::parse_django(s)
+            .or_else(|| pbkdf2::parse_ldap(s))
+            .unwrap_or(Err("unsupported_kdf"));
+    }
     if s.starts_with("$2a$") || s.starts_with("$2b$") || s.starts_with("$2y$") {
         let (cost, salt, tag) = bcrypt::parse(s).ok_or("bad_input")?;
         return Ok(Scheme::Bcrypt { cost, salt, tag });

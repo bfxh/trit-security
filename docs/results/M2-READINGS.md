@@ -503,3 +503,27 @@ release、单线程、`--preset dict`、每条目标 29 次尝试命中（三条
 - 轮数 0 / 字段缺失 / 表外字符报 `bad_input`，未知 ident（如 `$pbkdf2-md5$`）报 `unsupported_kdf`。
 - 复核脚本的 ab64 只把 `.` 换回 `+` 再补 `=`；passlib 的 ab64 解码两边都认，所以 `+`/`/` 也照收。
 - 输入清单、明文与词表是合成小样（`targets.tsv`、`plain.jsonl`、`dict_all.txt`，四条目标是 passlib 现生成的串）。命令：`./target/release/pwaudit --targets targets.tsv --dict dict_all.txt --out out.jsonl --i-own-this "自建合成语料，用于本仓评测" --preset dict --budget-tries 100000 --jobs 1`。
+
+
+## 26. Django 与 LDAP 两种 PBKDF2 外壳
+
+`src/kdf/pbkdf2.rs` 增 `parse_django` / `parse_ldap` / `looks_aliased` / `parse_fields`，内部仍落 `Scheme::Pbkdf2`（判定/成本/标定不动）：
+
+- Django：`pbkdf2_sha256$<rounds>$<盐原文>$<标签>`（另有 `pbkdf2_sha1$…`），盐是 UTF-8 原文、标签是带 `=` 填充的标准 base64；
+- LDAP（passlib）：`{PBKDF2-SHA256}<rounds>$<ab64 盐>$<ab64 标签>`，`{PBKDF2}` 与 `{PBKDF2-SHA1}` 都是 SHA-1；
+- `Scheme::parse` 对非 `$` 的外壳分发，族名归一（小写、`_`→`-`、去 `{}`）；未知 `{PBKDF2-MD5}` → `unsupported_kdf`，轮数 0 → `bad_input`。
+
+向量：Django 4 条、LDAP 4 条（passlib 生成、`hashlib.pbkdf2_hmac` 复核），另有族列写 `pbkdf2` 也认、写 `bcrypt` 报 `algo_hash_mismatch` 的反例。五条 1000 轮别名目标合跑（`aliases/` 合成小样，词表 `omega/password/wrong`，口令都是 `password`）：全部 `cracked`、`tries=8`、`elapsed_ms` 7–12、`est_ms` 0.96–1.55；`scripts/pwaudit_replay.py` 增 Django/LDAP 分支，五条复算 `复核 5 条，失败 0 条`。
+
+## 27. 毫秒预算调度 `--budget-ms`
+
+`src/sched.rs`：每目标单次估计耗时 `c_t`（慢哈希 = `kdf_calib.est_ms`，快哈希 = 本次实测 `fast_try_ns`），N = 会跑的目标数（解析失败与 `--max-cost-ms` 闸掉的不计），每目标配额 `floor((B/N)/c_t)` 再以 `--budget-tries` 封顶，剩余不重分配；耗尽记 `budget_hit="ms"`，meta 增 `budget_ms` / `fast_try_ns`。依据：先验 `p(第 k 次命中) ∝ 1/k` 下，各目标同分布时总估计毫秒约束的贪心最优是等**估计毫秒**，不是等尝试数。
+
+混合合成语料（4 条 PBKDF2 慢目标 + 8 条 MD5 快目标，5 seed；主仓同逻辑评测）：
+
+| B (ms) | 等 tries 命中 | 等 ms 命中 | 等 tries 耗时 | 等 ms 耗时 |
+|---|---|---|---|---|
+| 600 | 0 | 9 | 560–644 ms | 293–363 ms |
+| 2000 | 4 | 11 | 1671–1765 ms | 505–582 ms |
+
+本仓二进制复核：`aliases` 五条 `复核 5 条，失败 0 条`；`sched` seed1 B=600 得 9 条 `cracked`，`复核 12 条，失败 0 条`。边界：快哈希 `fast_try_ns` 只量 `matches` 哈希核（完整管线约慢 1.3×），慢哈希标定每次重标有噪声；与 `--time-limit-ms` 同属运行时预算，不承诺 J2 逐字节复现，配额可按台账 meta 复算。

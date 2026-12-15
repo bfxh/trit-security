@@ -7,7 +7,7 @@
 
 - [x] `target.rs`：算法识别（md5 / sha1 / sha256 / sha512 / ntlm）+ 零依赖实现 + 已知向量自校验
 - [x] `rules.rs`：字典 / 变异 / 掩码三件；预设 `--preset dict|basic|full`，另有外部规则文件 `--rules`
-- [x] `main.rs`：预算三件（`--budget-tries` / `--time-limit-ms` / `--max-ram-mb`）
+- [x] `main.rs`：预算四件（`--budget-tries` / `--time-limit-ms` / `--budget-ms` / `--max-ram-mb`）
       + `--jobs`（按目标分片）；预算耗尽收敛为 `NotWithinBudget`，`budget_hit` 写清是哪个预算先耗光
 - [x] `metrics.rs`：吞吐 `tries/s`、单目标耗时 p50/p90、命中按规则归因
 - [x] 台账 `pwaudit/1`（不落明文）+ `scripts/pwaudit_replay.py` 逐条复核 + `scripts/pwaudit_compare.py` 两份台账对照
@@ -55,6 +55,8 @@
 - [x] `$7$`（crypt(3) 的 scrypt）纳入能力面：参数与标签 6 bit 小端、盐不编码，四条向量由 libcrypt 生成并用 `hashlib.scrypt` 复核；两条目标 61 次尝试命中，估/实测 0.95× / 1.13×（`docs/results/M2-READINGS.md` §9）。
 - [x] argon2 v=16（1.0）纳入能力面：与 1.3 只差 H_0 的版本字与「后续 pass 覆盖还是 XOR」，四条向量取自 `argon2-cffi` 的 `version=16`，`$argon2id$v=16$..` 与 `v=19` 并存，台账只在非 1.3 时多写 `"v":16`（`docs/results/M2-READINGS.md` §10）。
 - [x] PBKDF2-HMAC 纳入能力面：passlib 三 ident（`$pbkdf2$` / `$pbkdf2-sha256$` / `$pbkdf2-sha512$`），盐与标签是 ab64（`.` 代替 `+`）；六条向量 passlib 生成 + `hashlib.pbkdf2_hmac` 复核；四条目标估计/实测 1.00–1.10×，`kdf_calib` 多 `pbkdf2` 三格（`docs/results/M2-READINGS.md` §25）。
+- [x] PBKDF2 外壳补齐：Django `pbkdf2_sha256$…` / `pbkdf2_sha1$…`（原文盐、带填充标准 base64 标签）与 LDAP `{PBKDF2-SHA256|SHA512|SHA1|}`；五种外壳 8 次尝试全命中，replay 5/5（§26）。
+- [x] 毫秒预算调度 `--budget-ms B`（`src/sched.rs`）：静态等估计毫秒配额 `floor((B/N)/c_t)`；4 慢 + 8 快混合 5 seed，B=600 命中 0→9、B=2000 4→11；快哈希核低估约 1.3×，剩余不重分配（§27）。
 - [x] 顺序评测底座：`scripts/pwaudit_order_eval.py` 造 64 目标合成语料（口令与词表同源，必在候选空间），seed 只打乱词表行序，按 `--order` 比 `tries` 的 median/p75/p90；`word` 29.3k / `class`=`rank` 17.1k（`docs/results/M2-READINGS.md` §11）。
 - [x] 候选级特征打分 v1（`--order feature`，`src/feature.rs`）：年份尾巴、常见数字尾巴、大小写形态、重复串等逐候选加分。**实测比 `class` 差**（median 42.5k vs 17.1k）——加性打分把「所有带年份的候选」抬成一个 9600 条的块，破坏了块序里「尾巴优先、词其次」的交错。结论：v1 只作为可复现的对照，不作默认；v2 必须保持交错。
 - [x] 候选级排序 v2：全量序列整轮只算一次、所有目标共用（`rules::feature_order` + `Arc`），闸门收进 `order()`、上限抬到 800 万。wide 预设实测 2.0s / 416MB，1 目标与 30 目标、jobs 1/2/8 都相同；tries 与 v1 逐位一致（`docs/results/M2-READINGS.md` §12）。
