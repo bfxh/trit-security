@@ -6,7 +6,8 @@
 - 新增 `src/date.rs`：`DDMMYYYY` / `YYYYMMDD` / `DDMMYY` 三种排版，年份 1900–2099，按「1970–2009 先来」的层序；空间 182 062 条，`date::count()` 可复算。
 - 规则文件新增 `dates = on|off`（`RuleSpec.dates`，默认关）；仓库带 `scripts/pwaudit_dates.rules`（basic + 日期块）。默认关，既有读数与 J7 不受影响。
 - 三序统一由一个 `emit_globals` 铺全局块（日期、掩码），`Block::Date` 参与 `score` / `feature` 的块排序，`SCORE_KEYS` 加 `date`。
-- 读数（`docs/results/M2-READINGS.md` §20）：852 条日期口令 0% → 30.0%，折算等权覆盖 +0.6pp；400 目标抽样看不见。代价：`class`/`rank` 里走不到，`score` 给权重时 p90 205 258 → 418 641。
+- 读数（`docs/results/M2-READINGS.md` §20）：定向集 852 条里真日期 281 条，0% → 91.1%，折算等权覆盖 +0.6pp；400 目标抽样看不见。代价：`class`/`rank` 里走不到，`score` 给权重时 p90 205 258 → 418 641。
+- 美式 `MMDDYYYY` 试过：空间 +73k、命中不变，已回退。
 
 ### Changed（数字后缀层序：按公开频次排后缀）
 
