@@ -1,6 +1,12 @@
 # Changelog
 
 ## [Unreleased]
+### Changed（数字后缀层序：按公开频次排后缀）
+
+- 新增 `src/digit_order.rs`：0–9 与 10–99 两层按 zxcvbn 训练片（前 20 000 条，按口令频次加权）降序排成常量表（`1` 77 399 次、`12` 3 617 次，`93`–`98` 为 0）。`score` / `feature` 走 `emit_block` 的数字块改用这张表，3 位以上仍升序；`rank` / `class` 的 `for_each_by_rank` 保持升序，读数逐位不变。
+- 候选多重集合不变，`tables_are_complete_permutations` 与 J7 集合比对守住。
+- 读数（`docs/results/M2-READINGS.md` §14，n=200 / seed 1）：`score` p75 56 509 → 38 880、p90 310 513 → 271 838，命中数 197 不变。代价：低频后缀更靠后，主流目标集中位由字典块决定、不动。
+
 ### Added（顺序评测底座 + 候选级特征打分 v1）
 
 - 新增 `scripts/pwaudit_order_eval.py`：造「口令与词表同源」的合成语料（64 目标），seed 只打乱词表行序，按 `--order` 比 `tries` 的 median/p75/p90，输出逐 seed 稳定性。多 seed 极差证明 `class` 的顺序对词表行序几乎不敏感（15.5），`word` 则完全由词表顺序决定（3148）。

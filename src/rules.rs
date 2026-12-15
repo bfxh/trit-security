@@ -658,7 +658,7 @@ impl Rules {
                 }
             }
             Block::Digits(lo, hi) => {
-                for n in *lo..(*hi).min(self.spec.digit_max) {
+                for n in crate::digit_order::iter(*lo, (*hi).min(self.spec.digit_max)) {
                     for w in words {
                         *tries += 1;
                         let s = format!("{}{}", w, n);
@@ -1231,7 +1231,8 @@ mod tests {
             &model,
         );
         assert_eq!(n, spec.per_word() * 2);
-        assert_eq!(seen[0].0, "b0", "权重最高的 d1 块先走，块内 b 频率高");
+        // d1 块内 1 号后缀在频次序最前，b 词频高，故首条是 b1（后阶层序，见 §14）。
+        assert_eq!(seen[0].0, "b1", "权重最高的 d1 块先走，块内 b 频率高");
 
         let mut scored: Vec<String> = seen.iter().map(|(s, _)| s.clone()).collect();
         scored.sort();
